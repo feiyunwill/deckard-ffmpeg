@@ -487,40 +487,113 @@ static av_always_inline int decode_dc_coeffs(GetBitContext *gb, int16_t *out,
 static const uint8_t run_to_cb[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C };
 static const uint8_t lev_to_cb[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C };
 
+static av_always_inline int prores_read_codeword(uint64_t *pbitbuf, unsigned *pvalid,
+                                                 const uint8_t **pptr, const uint8_t *buf_end,
+                                                 unsigned int codebook,
+                                                 unsigned int *val_out, unsigned int *bits_out)
+{
+    uint64_t bitbuf = *pbitbuf;
+    unsigned int valid = *pvalid;
+    unsigned int rice_order, exp_order, switch_bits;
+    unsigned int q, buf, bits, val;
+
+    if (valid < 32 && *pptr < buf_end) {
+        bitbuf  |= (uint64_t)AV_RB32(*pptr) << (32 - valid);
+        *pptr   += 4;
+        valid   += 32;
+    }
+
+    buf         = (uint32_t)(bitbuf >> 32);
+    switch_bits = codebook & 3;
+    rice_order  = codebook >> 5;
+    exp_order   = (codebook >> 2) & 7;
+    q           = 31 - av_log2(buf);
+
+    if (q > switch_bits) {
+        bits = exp_order - switch_bits + (q << 1);
+        if (bits > 31)
+            return AVERROR_INVALIDDATA;
+        val = (buf >> (32 - bits)) - (1U << exp_order) +
+              ((switch_bits + 1) << rice_order);
+    } else if (rice_order) {
+        bits = q + 1 + rice_order;
+        val = (q << rice_order) +
+              ((buf >> (32 - bits)) & ((1U << rice_order) - 1));
+    } else {
+        bits = q + 1;
+        val  = q;
+    }
+
+    *pbitbuf  = bitbuf << bits;
+    *pvalid   = valid > bits ? valid - bits : 0;
+    *val_out  = val;
+    *bits_out = bits;
+    return 0;
+}
+
 static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContext *gb,
                                              int16_t *out, int blocks_per_slice)
 {
     const ProresContext *ctx = avctx->priv_data;
+    const uint8_t *const scan = ctx->scan;
     int block_mask, sign;
     unsigned pos, run, level;
     int max_coeffs, i, left_bits;
     int log2_block_count = av_log2(blocks_per_slice);
+    uint64_t bitbuf = gb->bits;
+    unsigned bits_valid = gb->bits_valid;
+    const uint8_t *ptr = gb->ptr;
+    const uint8_t *const buf_end = gb->buffer_end;
 
     run   = 4;
     level = 2;
 
     max_coeffs = 64 << log2_block_count;
     block_mask = blocks_per_slice - 1;
+    left_bits  = get_bits_left(gb);
 
     for (pos = block_mask;;) {
-        left_bits = get_bits_left(gb);
-        if (left_bits <= 0 || (left_bits < 32 && !show_bits(gb, left_bits)))
-            break;
+        unsigned int bits_run, bits_level;
 
-        DECODE_CODEWORD(run, run_to_cb[FFMIN(run,  15)], gb);
+        if (left_bits <= 0)
+            break;
+        if (left_bits < 32) {
+            if (bits_valid < (unsigned)left_bits && ptr < buf_end) {
+                bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
+                ptr        += 4;
+                bits_valid += 32;
+            }
+            if (!(bitbuf >> (64 - left_bits)))
+                break;
+        }
+
+        if (prores_read_codeword(&bitbuf, &bits_valid, &ptr, buf_end,
+                                 run_to_cb[FFMIN(run, 15U)], &run, &bits_run) < 0)
+            return AVERROR_INVALIDDATA;
+        left_bits -= (int)bits_run;
+
         pos += run + 1;
         if (pos >= max_coeffs) {
             av_log(avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", pos, max_coeffs);
             return AVERROR_INVALIDDATA;
         }
 
-        DECODE_CODEWORD(level, lev_to_cb[FFMIN(level, 9)], gb);
+        if (prores_read_codeword(&bitbuf, &bits_valid, &ptr, buf_end,
+                                 lev_to_cb[FFMIN(level, 9U)], &level, &bits_level) < 0)
+            return AVERROR_INVALIDDATA;
         level += 1;
 
         i = pos >> log2_block_count;
 
-        sign = -(int)get_bits1(gb);
-        out[((pos & block_mask) << 6) + ctx->scan[i]] = ((level ^ sign) - sign);
+        if (bits_valid) {
+            sign        = -(int)(bitbuf >> 63);
+            bitbuf    <<= 1;
+            bits_valid--;
+        } else {
+            sign = 0;
+        }
+        left_bits -= (int)bits_level + 1;
+        out[((pos & block_mask) << 6) + scan[i]] = (int16_t)((level ^ sign) - sign);
     }
 
     return 0;
@@ -538,8 +611,7 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
     int i, blocks_per_slice = slice->mb_count<<2;
     int ret;
 
-    for (i = 0; i < blocks_per_slice; i++)
-        ctx->bdsp.clear_block(blocks+(i<<6));
+    memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
 
     init_get_bits(&gb, buf, buf_size << 3);
 
@@ -549,13 +621,22 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
         return ret;
 
     block = blocks;
-    for (i = 0; i < slice->mb_count; i++) {
-        ctx->prodsp.idct_put(dst, dst_stride, block+(0<<6), qmat);
-        ctx->prodsp.idct_put(dst             +8, dst_stride, block+(1<<6), qmat);
-        ctx->prodsp.idct_put(dst+4*dst_stride  , dst_stride, block+(2<<6), qmat);
-        ctx->prodsp.idct_put(dst+4*dst_stride+8, dst_stride, block+(3<<6), qmat);
-        block += 4*64;
-        dst += 16;
+    if (ctx->prodsp.idct_put2) {
+        for (i = 0; i < slice->mb_count; i++) {
+            ctx->prodsp.idct_put2(dst,                dst + 8,                dst_stride, block + (0 << 6), qmat);
+            ctx->prodsp.idct_put2(dst + 4*dst_stride, dst + 4*dst_stride + 8, dst_stride, block + (2 << 6), qmat);
+            block += 4 * 64;
+            dst += 16;
+        }
+    } else {
+        for (i = 0; i < slice->mb_count; i++) {
+            ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
+            ctx->prodsp.idct_put(dst             +8, dst_stride, block+(1<<6), qmat);
+            ctx->prodsp.idct_put(dst+4*dst_stride  , dst_stride, block+(2<<6), qmat);
+            ctx->prodsp.idct_put(dst+4*dst_stride+8, dst_stride, block+(3<<6), qmat);
+            block += 4*64;
+            dst += 16;
+        }
     }
     return 0;
 }
@@ -572,8 +653,7 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
     int i, j, blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
     int ret;
 
-    for (i = 0; i < blocks_per_slice; i++)
-        ctx->bdsp.clear_block(blocks+(i<<6));
+    memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
 
     /* Some encodes have empty chroma scans to simulate grayscale */
     if (buf_size) {
@@ -586,12 +666,22 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
     }
 
     block = blocks;
-    for (i = 0; i < slice->mb_count; i++) {
-        for (j = 0; j < log2_blocks_per_mb; j++) {
-            ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
-            ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
-            block += 2*64;
-            dst += 8;
+    if (ctx->prodsp.idct_put2) {
+        for (i = 0; i < slice->mb_count; i++) {
+            for (j = 0; j < log2_blocks_per_mb; j++) {
+                ctx->prodsp.idct_put2(dst, dst + 4 * dst_stride, dst_stride, block, qmat);
+                block += 2 * 64;
+                dst += 8;
+            }
+        }
+    } else {
+        for (i = 0; i < slice->mb_count; i++) {
+            for (j = 0; j < log2_blocks_per_mb; j++) {
+                ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
+                ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
+                block += 2*64;
+                dst += 8;
+            }
         }
     }
     return 0;
@@ -610,8 +700,7 @@ static void decode_slice_alpha(const ProresContext *ctx,
     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
     int16_t *block;
 
-    for (i = 0; i < blocks_per_slice<<2; i++)
-        ctx->bdsp.clear_block(blocks+(i<<6));
+    memset(blocks, 0, (size_t)blocks_per_slice * 4 * 64 * sizeof(int16_t));
 
     init_get_bits(&gb, buf, buf_size << 3);
 
@@ -640,8 +729,8 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int 
     int luma_stride, chroma_stride;
     int y_data_size, u_data_size, v_data_size, a_data_size, offset;
     uint8_t *dest_y, *dest_u, *dest_v;
-    LOCAL_ALIGNED_16(int16_t, qmat_luma_scaled,  [64]);
-    LOCAL_ALIGNED_16(int16_t, qmat_chroma_scaled,[64]);
+    LOCAL_ALIGNED_32(int16_t, qmat_luma_scaled,  [64]);
+    LOCAL_ALIGNED_32(int16_t, qmat_chroma_scaled,[64]);
     int mb_x_shift;
     int ret;
 
@@ -668,9 +757,13 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int 
 
     buf += hdr_size;
 
-    for (i = 0; i < 64; i++) {
-        qmat_luma_scaled  [i] = ctx->qmat_luma  [i] * qscale;
-        qmat_chroma_scaled[i] = ctx->qmat_chroma[i] * qscale;
+    {
+        const uint8_t *restrict ql = ctx->qmat_luma;
+        const uint8_t *restrict qc = ctx->qmat_chroma;
+        for (i = 0; i < 64; i++) {
+            qmat_luma_scaled  [i] = (int16_t)(ql[i] * qscale);
+            qmat_chroma_scaled[i] = (int16_t)(qc[i] * qscale);
+        }
     }
 
     if (ctx->frame_type == 0) {

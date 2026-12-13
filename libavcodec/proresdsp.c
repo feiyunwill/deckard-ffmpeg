@@ -171,6 +171,7 @@ static void prores_idct_put_bayer_12_c(uint16_t *out, ptrdiff_t linesize,
 
 av_cold void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample)
 {
+    dsp->idct_put2 = NULL;
     if (bits_per_raw_sample == 10) {
         dsp->idct_put = prores_idct_put_10_c;
         dsp->idct_permutation_type = FF_IDCT_PERM_NONE;

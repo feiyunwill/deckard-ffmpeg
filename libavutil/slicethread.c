@@ -41,9 +41,18 @@ struct AVSliceThread {
     int             nb_threads;
     int             nb_active_threads;
     int             nb_jobs;
+    unsigned        batch_size;
+    unsigned        bulk_end;
 
+    uint8_t         pad0[64];
     atomic_uint     first_job;
+    uint8_t         pad1[64];
     atomic_uint     current_job;
+    uint8_t         pad2[64];
+    atomic_uint     tail_job;
+    uint8_t         pad3[64];
+    atomic_uint     workers_done;
+    uint8_t         pad4[64];
     pthread_mutex_t done_mutex;
     pthread_cond_t  done_cond;
     int             done;
@@ -61,27 +70,52 @@ struct AVSliceThread {
 #endif
 };
 
-static int run_jobs(AVSliceThread *ctx)
+static void run_job_range(AVSliceThread *ctx, unsigned start, unsigned end,
+                          unsigned first_job, unsigned nb_jobs, unsigned nb_active_threads)
 {
-    unsigned nb_jobs    = ctx->nb_jobs;
-    unsigned nb_active_threads = ctx->nb_active_threads;
-    unsigned first_job    = atomic_fetch_add_explicit(&ctx->first_job, 1, memory_order_acq_rel);
-    unsigned current_job  = first_job;
-
-    do {
+    for (unsigned job = start; job < end; job++) {
         int ret = atomic_load_explicit(&ctx->error, memory_order_relaxed);
         if (ret)
-            continue;
-        ret = ctx->worker_func(ctx->priv, current_job, first_job, nb_jobs, nb_active_threads);
+            break;
+        ret = ctx->worker_func(ctx->priv, job, first_job, nb_jobs, nb_active_threads);
         if (ret) {
             int prev = 0;
             atomic_compare_exchange_strong_explicit(&ctx->error, &prev, ret,
                                                     memory_order_relaxed,
                                                     memory_order_relaxed);
+            break;
         }
-    } while ((current_job = atomic_fetch_add_explicit(&ctx->current_job, 1, memory_order_acq_rel)) < nb_jobs);
+    }
+}
 
-    return current_job == nb_jobs + nb_active_threads - 1;
+static int run_jobs(AVSliceThread *ctx)
+{
+    unsigned nb_jobs           = ctx->nb_jobs;
+    unsigned nb_active_threads = ctx->nb_active_threads;
+    unsigned first_job         = atomic_fetch_add_explicit(&ctx->first_job, 1, memory_order_acq_rel);
+    unsigned current_job       = first_job;
+    unsigned batch             = ctx->batch_size;
+    unsigned bulk_end          = ctx->bulk_end;
+
+    if (current_job < nb_jobs)
+        run_job_range(ctx, current_job, current_job + 1, first_job, nb_jobs, nb_active_threads);
+
+    if (batch > 1) {
+        while ((current_job = atomic_fetch_add_explicit(&ctx->current_job, batch, memory_order_relaxed)) < bulk_end) {
+            if (atomic_load_explicit(&ctx->error, memory_order_relaxed))
+                break;
+            run_job_range(ctx, current_job, FFMIN(current_job + batch, bulk_end),
+                          first_job, nb_jobs, nb_active_threads);
+        }
+    }
+
+    while ((current_job = atomic_fetch_add_explicit(&ctx->tail_job, 1, memory_order_relaxed)) < nb_jobs) {
+        if (atomic_load_explicit(&ctx->error, memory_order_relaxed))
+            break;
+        run_job_range(ctx, current_job, current_job + 1, first_job, nb_jobs, nb_active_threads);
+    }
+
+    return atomic_fetch_add_explicit(&ctx->workers_done, 1, memory_order_acq_rel) == nb_active_threads - 1;
 }
 
 static void *attribute_align_arg thread_worker(void *v)
@@ -153,6 +187,8 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
 
     atomic_init(&ctx->first_job, 0);
     atomic_init(&ctx->current_job, 0);
+    atomic_init(&ctx->tail_job, 0);
+    atomic_init(&ctx->workers_done, 0);
     ret = pthread_mutex_init(&ctx->done_mutex, NULL);
     if (ret) {
         av_freep(&ctx->workers);
@@ -210,9 +246,24 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
     av_assert0(nb_jobs > 0);
     ctx->nb_jobs           = nb_jobs;
     ctx->nb_active_threads = FFMIN(nb_jobs, ctx->nb_threads);
+    {
+        unsigned active = ctx->nb_active_threads;
+        unsigned rem    = (unsigned)nb_jobs > active ? (unsigned)nb_jobs - active : 0;
+        if (rem > active * 16U) {
+            unsigned batch = FFMIN(FFMAX((rem - active * 8U) / (active * 12U), 2U), 16U);
+            unsigned bulk  = ((rem - active * 4U) / batch) * batch;
+            ctx->batch_size = batch;
+            ctx->bulk_end   = active + bulk;
+        } else {
+            ctx->batch_size = 1;
+            ctx->bulk_end   = active;
+        }
+    }
     atomic_store_explicit(&ctx->error, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->first_job, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->current_job, ctx->nb_active_threads, memory_order_relaxed);
+    atomic_store_explicit(&ctx->tail_job, ctx->bulk_end, memory_order_relaxed);
+    atomic_store_explicit(&ctx->workers_done, 0, memory_order_relaxed);
     nb_workers             = ctx->nb_active_threads;
     if (!ctx->main_func || !execute_main)
         nb_workers--;
