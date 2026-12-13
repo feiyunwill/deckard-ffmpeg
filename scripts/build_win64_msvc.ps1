@@ -124,7 +124,19 @@ if errorlevel 1 exit /b 1
         }
     }
 
-    # 2. Static dav1d (commit 12da134, LTO + runtime CPUID SIMD, NO global /arch:AVX2)
+    # 2. Static dav1d (commit 12da134 + deckard patches, LTO + runtime CPUID SIMD, NO global /arch:AVX2)
+    $dav1dPatchDir = Join-Path $jSrc "patches\dav1d"
+    if (Test-Path $dav1dPatchDir) {
+        $dav1dSrcTree = Join-Path $jBld "deps\dav1d"
+        foreach ($pf in (Get-ChildItem -LiteralPath $dav1dPatchDir -Filter "*.patch" | Sort-Object Name)) {
+            & git -C $dav1dSrcTree apply --reverse --check $pf.FullName 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Applying dav1d patch $($pf.Name)..."
+                & git -C $dav1dSrcTree apply $pf.FullName
+                if ($LASTEXITCODE -ne 0) { throw "Failed to apply dav1d patch $($pf.Name)" }
+            }
+        }
+    }
     $dav1dPrefix = Join-Path $jBld "prefix-dav1d"
     $dav1dLib    = Join-Path $dav1dPrefix "lib\dav1d.lib"
     $dav1dPc     = Join-Path $dav1dPrefix "lib\pkgconfig\dav1d.pc"
