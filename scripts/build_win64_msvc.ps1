@@ -4,6 +4,7 @@ param(
     [string]$BuildRoot = "C:\b\ff",
     [int]$Jobs = 6,
     [ValidateSet("Release", "PgoGen", "PgoUse")][string]$PgoMode = "Release",
+    [switch]$NoPgoAggressive,
     [string]$PgoDir = "",
     [string]$OutDir = "",
     [string]$WorkDir = ""
@@ -191,7 +192,8 @@ if errorlevel 1 exit /b 1
         } else {
             $pgds = @(Get-ChildItem -LiteralPath $PgoDir -Filter "*.pgd" -ErrorAction SilentlyContinue)
             if ($pgds.Count -eq 0) { throw "PgoUse requires existing .pgd files in $PgoDir" }
-            $makeLdsoArg = "'LDSOFLAGS=-USEPROFILE:PGD=$wPgoDir/" + '$$(@F:.dll=.pgd)' + "'"
+            $aggOpt = if ($NoPgoAggressive) { "" } else { ",AGGRESSIVE" }
+            $makeLdsoArg = "'LDSOFLAGS=-USEPROFILE:PGD=$wPgoDir/" + '$$(@F:.dll=.pgd)' + "$aggOpt'"
         }
     }
 
