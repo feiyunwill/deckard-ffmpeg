@@ -2792,6 +2792,8 @@ int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
             if (sti->first_dts == AV_NOPTS_VALUE &&
                 (!(ic->iformat->flags & AVFMT_NOTIMESTAMPS) || sti->need_parsing == AVSTREAM_PARSE_FULL_RAW) &&
                 sti->codec_info_nb_frames < ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) ? 1 : ic->max_ts_probe) &&
+                !(sti->nb_index_entries > 0 && st->start_time != AV_NOPTS_VALUE && !sti->need_parsing &&
+                  av_get_exact_bits_per_sample(st->codecpar->codec_id) > 0) &&
                 (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
                  st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO))
                 break;

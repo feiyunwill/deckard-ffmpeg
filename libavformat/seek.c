@@ -91,23 +91,29 @@ int ff_add_index_entry(AVIndexEntry **index_entries,
 
     *index_entries = entries;
 
-    index = ff_index_search_timestamp(*index_entries, *nb_index_entries,
-                                      timestamp, AVSEEK_FLAG_ANY);
-    if (index < 0) {
+    if (*nb_index_entries > 0 &&
+        entries[*nb_index_entries - 1].timestamp < timestamp) {
         index = (*nb_index_entries)++;
         ie    = &entries[index];
-        av_assert0(index == 0 || ie[-1].timestamp < timestamp);
     } else {
-        ie = &entries[index];
-        if (ie->timestamp != timestamp) {
-            if (ie->timestamp <= timestamp)
-                return -1;
-            memmove(entries + index + 1, entries + index,
-                    sizeof(AVIndexEntry) * (*nb_index_entries - index));
-            (*nb_index_entries)++;
-        } else if (ie->pos == pos && distance < ie->min_distance)
-            // do not reduce the distance
-            distance = ie->min_distance;
+        index = ff_index_search_timestamp(*index_entries, *nb_index_entries,
+                                          timestamp, AVSEEK_FLAG_ANY);
+        if (index < 0) {
+            index = (*nb_index_entries)++;
+            ie    = &entries[index];
+            av_assert0(index == 0 || ie[-1].timestamp < timestamp);
+        } else {
+            ie = &entries[index];
+            if (ie->timestamp != timestamp) {
+                if (ie->timestamp <= timestamp)
+                    return -1;
+                memmove(entries + index + 1, entries + index,
+                        sizeof(AVIndexEntry) * (*nb_index_entries - index));
+                (*nb_index_entries)++;
+            } else if (ie->pos == pos && distance < ie->min_distance)
+                // do not reduce the distance
+                distance = ie->min_distance;
+        }
     }
 
     ie->pos          = pos;

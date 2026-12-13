@@ -988,6 +988,101 @@ static void init_dimensions(H264Context *h)
     h->crop_bottom         = cb;
 }
 
+/* Export timing info, SAR, and bit depth from the active SPS to AVCodecContext. */
+static void h264_export_timing_and_sar(H264Context *h, const SPS *sps)
+{
+    ff_set_sar(h->avctx, sps->vui.sar);
+    h->avctx->bits_per_raw_sample = sps->bit_depth_luma;
+
+    if (sps->timing_info_present_flag) {
+        int64_t den = sps->time_scale;
+        if (h->x264_build < 44U)
+            den *= 2;
+        av_reduce(&h->avctx->framerate.den, &h->avctx->framerate.num,
+                  sps->num_units_in_tick * 2, den, 1 << 30);
+    }
+}
+
+/* Export coding geometry, profile, and colorimetry from SPS/SEI to AVCodecContext. */
+static void h264_export_sps_params(H264Context *h, const SPS *sps, int *needs_reinit)
+{
+    h->avctx->profile = ff_h264_get_profile(sps);
+    h->avctx->level   = sps->level_idc;
+    h->avctx->refs    = sps->ref_frame_count;
+
+    h->mb_width  = sps->mb_width;
+    h->mb_height = sps->mb_height;
+    h->mb_num    = h->mb_width * h->mb_height;
+    h->mb_stride = h->mb_width + 1;
+
+    h->b_stride = h->mb_width * 4;
+
+    h->chroma_y_shift = sps->chroma_format_idc <= 1; // 400 uses yuv420p
+
+    h->width  = 16 * h->mb_width;
+    h->height = 16 * h->mb_height;
+
+    init_dimensions(h);
+
+    if (sps->vui.video_signal_type_present_flag) {
+        h->avctx->color_range = sps->vui.video_full_range_flag > 0 ? AVCOL_RANGE_JPEG
+                                                                   : AVCOL_RANGE_MPEG;
+        if (sps->vui.colour_description_present_flag) {
+            if (needs_reinit && h->avctx->colorspace != sps->vui.matrix_coeffs)
+                *needs_reinit = 1;
+            h->avctx->color_primaries = sps->vui.colour_primaries;
+            h->avctx->color_trc       = sps->vui.transfer_characteristics;
+            h->avctx->colorspace      = sps->vui.matrix_coeffs;
+        }
+    }
+
+    if (h->sei.common.alternative_transfer.present &&
+        av_color_transfer_name(h->sei.common.alternative_transfer.preferred_transfer_characteristics) &&
+        h->sei.common.alternative_transfer.preferred_transfer_characteristics != AVCOL_TRC_UNSPECIFIED) {
+        h->avctx->color_trc = h->sei.common.alternative_transfer.preferred_transfer_characteristics;
+    }
+}
+
+/* Export stream parameters without initializing slice tables when skipping decode (AVDISCARD_ALL). */
+static int h264_export_stream_params(H264Context *h, const H264SliceContext *sl)
+{
+    const PPS *pps = h->ps.pps_list[sl->pps_id];
+    const SPS *sps;
+    int ret;
+
+    if (!pps || !pps->sps)
+        return AVERROR_INVALIDDATA;
+
+    av_refstruct_replace(&h->ps.pps, pps);
+    h->ps.sps = pps->sps;
+    sps = h->ps.sps;
+
+    if (!h->setup_finished)
+        h264_export_sps_params(h, sps, NULL);
+    h->avctx->chroma_sample_location = sps->vui.chroma_location;
+    h264_export_timing_and_sar(h, sps);
+
+    if ((sps->bitstream_restriction_flag ||
+         h->avctx->strict_std_compliance >= FF_COMPLIANCE_STRICT) &&
+        h->avctx->has_b_frames < sps->num_reorder_frames)
+        h->avctx->has_b_frames = sps->num_reorder_frames;
+
+    if (sps->bit_depth_luma < 8 || sps->bit_depth_luma > 14 ||
+        sps->bit_depth_luma == 11 || sps->bit_depth_luma == 13) {
+        av_log(h->avctx, AV_LOG_ERROR, "Unsupported bit depth %d\n",
+               sps->bit_depth_luma);
+        return AVERROR_INVALIDDATA;
+    }
+
+    ret = get_pixel_format(h, h->avctx->pix_fmt == AV_PIX_FMT_NONE,
+                           sl->data_partitioning);
+    if (ret < 0)
+        return ret;
+    h->avctx->pix_fmt = ret;
+
+    return 0;
+}
+
 static int h264_slice_header_init(H264Context *h)
 {
     const SPS *sps = h->ps.sps;
@@ -998,17 +1093,9 @@ static int h264_slice_header_init(H264Context *h)
         goto fail;
     }
 
-    ff_set_sar(h->avctx, sps->vui.sar);
+    h264_export_timing_and_sar(h, sps);
     av_pix_fmt_get_chroma_sub_sample(h->avctx->pix_fmt,
                                      &h->chroma_x_shift, &h->chroma_y_shift);
-
-    if (sps->timing_info_present_flag) {
-        int64_t den = sps->time_scale;
-        if (h->x264_build < 44U)
-            den *= 2;
-        av_reduce(&h->avctx->framerate.den, &h->avctx->framerate.num,
-                  sps->num_units_in_tick * 2, den, 1 << 30);
-    }
 
     ff_h264_free_tables(h);
 
@@ -1121,43 +1208,8 @@ static int h264_init_ps(H264Context *h, const H264SliceContext *sl, int first_sl
     if (first_slice && av_cmp_q(sps->vui.sar, h->avctx->sample_aspect_ratio))
         must_reinit = 1;
 
-    if (!h->setup_finished) {
-        h->avctx->profile = ff_h264_get_profile(sps);
-        h->avctx->level   = sps->level_idc;
-        h->avctx->refs    = sps->ref_frame_count;
-
-        h->mb_width  = sps->mb_width;
-        h->mb_height = sps->mb_height;
-        h->mb_num    = h->mb_width * h->mb_height;
-        h->mb_stride = h->mb_width + 1;
-
-        h->b_stride = h->mb_width * 4;
-
-        h->chroma_y_shift = sps->chroma_format_idc <= 1; // 400 uses yuv420p
-
-        h->width  = 16 * h->mb_width;
-        h->height = 16 * h->mb_height;
-
-        init_dimensions(h);
-
-        if (sps->vui.video_signal_type_present_flag) {
-            h->avctx->color_range = sps->vui.video_full_range_flag > 0 ? AVCOL_RANGE_JPEG
-                                                                       : AVCOL_RANGE_MPEG;
-            if (sps->vui.colour_description_present_flag) {
-                if (h->avctx->colorspace != sps->vui.matrix_coeffs)
-                    needs_reinit = 1;
-                h->avctx->color_primaries = sps->vui.colour_primaries;
-                h->avctx->color_trc       = sps->vui.transfer_characteristics;
-                h->avctx->colorspace      = sps->vui.matrix_coeffs;
-            }
-        }
-
-        if (h->sei.common.alternative_transfer.present &&
-            av_color_transfer_name(h->sei.common.alternative_transfer.preferred_transfer_characteristics) &&
-            h->sei.common.alternative_transfer.preferred_transfer_characteristics != AVCOL_TRC_UNSPECIFIED) {
-            h->avctx->color_trc = h->sei.common.alternative_transfer.preferred_transfer_characteristics;
-        }
-    }
+    if (!h->setup_finished)
+        h264_export_sps_params(h, sps, &needs_reinit);
     h->avctx->chroma_sample_location = sps->vui.chroma_location;
 
     if (!h->context_initialized || must_reinit || needs_reinit) {
@@ -2264,6 +2316,11 @@ int ff_h264_queue_decode_slice(H264Context *h, const H2645NAL *nal,
             (h->avctx->skip_frame >= AVDISCARD_NONINTRA && sl->slice_type_nos != AV_PICTURE_TYPE_I) ||
             (h->avctx->skip_frame >= AVDISCARD_NONKEY && h->nal_unit_type != H264_NAL_IDR_SLICE && h->sei.recovery_point.recovery_frame_cnt < 0) ||
             h->avctx->skip_frame >= AVDISCARD_ALL) {
+            if (h->avctx->skip_frame >= AVDISCARD_ALL && first_slice && !h->context_initialized) {
+                ret = h264_export_stream_params(h, sl);
+                if (ret < 0)
+                    return ret;
+            }
             return 0;
         }
     }

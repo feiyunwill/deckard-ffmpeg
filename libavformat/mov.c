@@ -2873,18 +2873,43 @@ static int mov_read_stco(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         return AVERROR(ENOMEM);
     sc->chunk_count = entries;
 
-    if      (atom.type == MKTAG('s','t','c','o'))
-        for (i = 0; i < entries && !pb->eof_reached; i++)
-            sc->chunk_offsets[i] = avio_rb32(pb);
-    else if (atom.type == MKTAG('c','o','6','4'))
-        for (i = 0; i < entries && !pb->eof_reached; i++) {
-            sc->chunk_offsets[i] = avio_rb64(pb);
-            if (sc->chunk_offsets[i] < 0) {
-                av_log(c->fc, AV_LOG_WARNING, "Impossible chunk_offset\n");
-                sc->chunk_offsets[i] = 0;
+    if (atom.type == MKTAG('s','t','c','o')) {
+        uint8_t buf[8192];
+        for (i = 0; i < entries && !pb->eof_reached; ) {
+            unsigned int chunk = FFMIN(entries - i, (unsigned int)(sizeof(buf) / 4));
+            int got = avio_read(pb, buf, chunk * 4);
+            unsigned int n = got > 0 ? (unsigned int)got / 4 : 0;
+            for (unsigned int k = 0; k < n; k++)
+                sc->chunk_offsets[i + k] = AV_RB32(buf + k * 4);
+            i += n;
+            if (got < (int)(chunk * 4)) {
+                if (!pb->eof_reached)
+                    avio_r8(pb);
+                break;
             }
         }
-    else
+    } else if (atom.type == MKTAG('c','o','6','4')) {
+        uint8_t buf[8192];
+        for (i = 0; i < entries && !pb->eof_reached; ) {
+            unsigned int chunk = FFMIN(entries - i, (unsigned int)(sizeof(buf) / 8));
+            int got = avio_read(pb, buf, chunk * 8);
+            unsigned int n = got > 0 ? (unsigned int)got / 8 : 0;
+            for (unsigned int k = 0; k < n; k++) {
+                int64_t offset = (int64_t)AV_RB64(buf + k * 8);
+                if (offset < 0) {
+                    av_log(c->fc, AV_LOG_WARNING, "Impossible chunk_offset\n");
+                    offset = 0;
+                }
+                sc->chunk_offsets[i + k] = offset;
+            }
+            i += n;
+            if (got < (int)(chunk * 8)) {
+                if (!pb->eof_reached)
+                    avio_r8(pb);
+                break;
+            }
+        }
+    } else
         return AVERROR_INVALIDDATA;
 
     sc->chunk_count = i;
@@ -3580,10 +3605,25 @@ static int mov_read_stsc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (!sc->stsc_data)
         return AVERROR(ENOMEM);
 
-    for (i = 0; i < entries && !pb->eof_reached; i++) {
-        sc->stsc_data[i].first = avio_rb32(pb);
-        sc->stsc_data[i].count = avio_rb32(pb);
-        sc->stsc_data[i].id = avio_rb32(pb);
+    {
+        uint8_t buf[768 * 12];
+        for (i = 0; i < entries && !pb->eof_reached; ) {
+            unsigned int chunk = FFMIN(entries - i, 768U);
+            int got = avio_read(pb, buf, chunk * 12);
+            unsigned int n = got > 0 ? (unsigned int)got / 12 : 0;
+            for (unsigned int k = 0; k < n; k++) {
+                const uint8_t *p = buf + k * 12;
+                sc->stsc_data[i + k].first = (int)AV_RB32(p);
+                sc->stsc_data[i + k].count = (int)AV_RB32(p + 4);
+                sc->stsc_data[i + k].id    = (int)AV_RB32(p + 8);
+            }
+            i += n;
+            if (got < (int)(chunk * 12)) {
+                if (!pb->eof_reached)
+                    avio_r8(pb);
+                break;
+            }
+        }
     }
 
     sc->stsc_count = i;
@@ -3798,6 +3838,30 @@ static int mov_read_stsz(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (!sc->sample_sizes)
         return AVERROR(ENOMEM);
 
+    if (field_size == 32 && sizeof(*sc->sample_sizes) == 4) {
+        int64_t data_size = sc->data_size;
+        uint32_t *sizes = (uint32_t *)sc->sample_sizes;
+
+        ret = ffio_read_size(pb, (uint8_t *)sizes, (size_t)entries * 4);
+        if (ret < 0) {
+            av_freep(&sc->sample_sizes);
+            av_log(c->fc, AV_LOG_WARNING, "STSZ atom truncated\n");
+            return 0;
+        }
+        for (i = 0; i < entries; i++) {
+            uint32_t sz = av_be2ne32(sizes[i]);
+            sizes[i] = sz;
+            if (sz > INT64_MAX - data_size) {
+                av_log(c->fc, AV_LOG_ERROR, "Sample size overflow in STSZ\n");
+                return AVERROR_INVALIDDATA;
+            }
+            data_size += sz;
+        }
+        sc->data_size    = data_size;
+        sc->sample_count = entries;
+        return 0;
+    }
+
     num_bytes = (entries*field_size+4)>>3;
 
     buf = av_malloc(num_bytes+AV_INPUT_BUFFER_PADDING_SIZE);
@@ -3816,14 +3880,19 @@ static int mov_read_stsz(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 
     init_get_bits(&gb, buf, 8*num_bytes);
 
-    for (i = 0; i < entries; i++) {
-        sc->sample_sizes[i] = get_bits_long(&gb, field_size);
-        if (sc->sample_sizes[i] > INT64_MAX - sc->data_size) {
-            av_free(buf);
-            av_log(c->fc, AV_LOG_ERROR, "Sample size overflow in STSZ\n");
-            return AVERROR_INVALIDDATA;
+    {
+        int64_t data_size = sc->data_size;
+        for (i = 0; i < entries; i++) {
+            unsigned int sz = get_bits_long(&gb, field_size);
+            sc->sample_sizes[i] = sz;
+            if (sz > INT64_MAX - data_size) {
+                av_free(buf);
+                av_log(c->fc, AV_LOG_ERROR, "Sample size overflow in STSZ\n");
+                return AVERROR_INVALIDDATA;
+            }
+            data_size += sz;
         }
-        sc->data_size += sc->sample_sizes[i];
+        sc->data_size = data_size;
     }
 
     sc->sample_count = i;
@@ -3867,54 +3936,88 @@ static int mov_read_stts(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (entries >= INT_MAX / sizeof(*sc->stts_data))
         return AVERROR(ENOMEM);
 
-    for (i = 0; i < entries && !pb->eof_reached; i++) {
-        unsigned int sample_duration;
-        unsigned int sample_count;
-        unsigned int min_entries = FFMIN(FFMAX(i + 1, 1024 * 1024), entries);
-        MOVStts *stts_data = av_fast_realloc(sc->stts_data, &sc->stts_allocated_size,
-                                             min_entries * sizeof(*sc->stts_data));
-        if (!stts_data) {
-            av_freep(&sc->stts_data);
+    if (entries) {
+        int64_t max_entries = atom.size > 8 ? (atom.size - 8) / 8 : 0;
+        unsigned int alloc_entries = max_entries > 0
+            ? (unsigned int)FFMIN((uint64_t)entries, (uint64_t)max_entries)
+            : FFMIN(entries, 1024U);
+        uint8_t buf[8192];
+        const int trace = av_log_get_level() >= AV_LOG_TRACE;
+
+        sc->stts_data = av_fast_realloc(NULL, &sc->stts_allocated_size,
+                                        alloc_entries * sizeof(*sc->stts_data));
+        if (!sc->stts_data) {
             sc->stts_count = 0;
             return AVERROR(ENOMEM);
         }
-        sc->stts_count = min_entries;
-        sc->stts_data = stts_data;
+        sc->stts_count = alloc_entries;
 
-        sample_count    = avio_rb32(pb);
-        sample_duration = avio_rb32(pb);
+        for (i = 0; i < entries && !pb->eof_reached; ) {
+            unsigned int chunk = FFMIN(entries - i, (unsigned int)(sizeof(buf) / 8));
+            int got;
+            unsigned int n;
 
-        sc->stts_data[i].count= sample_count;
-        sc->stts_data[i].duration= sample_duration;
+            if (i + chunk > sc->stts_count) {
+                unsigned int new_cnt = FFMIN(entries, FFMAX(i + chunk, sc->stts_count * 2));
+                MOVStts *stts_data = av_fast_realloc(sc->stts_data, &sc->stts_allocated_size,
+                                                     new_cnt * sizeof(*sc->stts_data));
+                if (!stts_data) {
+                    av_freep(&sc->stts_data);
+                    sc->stts_count = 0;
+                    return AVERROR(ENOMEM);
+                }
+                sc->stts_data = stts_data;
+                sc->stts_count = new_cnt;
+            }
 
-        av_log(c->fc, AV_LOG_TRACE, "sample_count=%u, sample_duration=%u\n",
-                sample_count, sample_duration);
+            got = avio_read(pb, buf, chunk * 8);
+            n = got > 0 ? (unsigned int)got / 8 : 0;
+            for (unsigned int k = 0; k < n; k++, i++) {
+                const uint8_t *p = buf + k * 8;
+                unsigned int sample_count    = AV_RB32(p);
+                unsigned int sample_duration = AV_RB32(p + 4);
 
-        /* STTS sample offsets are uint32 but some files store it as int32
-         * with negative values used to correct DTS delays.
-           There may be abnormally large values as well. */
-        if (sample_duration > c->max_stts_delta) {
-            // assume high delta is a correction if negative when cast as int32
-            int32_t delta_magnitude = (int32_t)sample_duration;
-            av_log(c->fc, AV_LOG_WARNING, "Too large sample offset %u in stts entry %u with count %u in st:%d. Clipping to 1.\n",
-                   sample_duration, i, sample_count, st->index);
-            sc->stts_data[i].duration = 1;
-            corrected_dts = av_sat_add64(corrected_dts, (delta_magnitude < 0 ? (int64_t)delta_magnitude : 1) * sample_count);
-        } else {
-            corrected_dts += sample_duration * (uint64_t)sample_count;
+                sc->stts_data[i].count    = sample_count;
+                sc->stts_data[i].duration = sample_duration;
+
+                if (trace)
+                    av_log(c->fc, AV_LOG_TRACE, "sample_count=%u, sample_duration=%u\n",
+                           sample_count, sample_duration);
+
+                /* STTS sample offsets are uint32 but some files store it as int32
+                 * with negative values used to correct DTS delays.
+                   There may be abnormally large values as well. */
+                if (sample_duration > c->max_stts_delta) {
+                    // assume high delta is a correction if negative when cast as int32
+                    int32_t delta_magnitude = (int32_t)sample_duration;
+                    av_log(c->fc, AV_LOG_WARNING, "Too large sample offset %u in stts entry %u with count %u in st:%d. Clipping to 1.\n",
+                           sample_duration, i, sample_count, st->index);
+                    sc->stts_data[i].duration = 1;
+                    corrected_dts = av_sat_add64(corrected_dts, (delta_magnitude < 0 ? (int64_t)delta_magnitude : 1) * sample_count);
+                } else {
+                    corrected_dts += sample_duration * (uint64_t)sample_count;
+                }
+
+                current_dts += sc->stts_data[i].duration * (uint64_t)sample_count;
+
+                if (current_dts > corrected_dts) {
+                    int64_t drift = av_sat_sub64(current_dts, corrected_dts) / FFMAX(sample_count, 1);
+                    uint32_t correction = (sc->stts_data[i].duration > drift) ? drift : sc->stts_data[i].duration - 1;
+                    current_dts -= correction * (uint64_t)sample_count;
+                    sc->stts_data[i].duration -= correction;
+                }
+
+                duration += (int64_t)sc->stts_data[i].duration * (uint64_t)sc->stts_data[i].count;
+                total_sample_count += sc->stts_data[i].count;
+            }
+            if (got < (int)(chunk * 8)) {
+                if (!pb->eof_reached)
+                    avio_r8(pb);
+                break;
+            }
         }
-
-        current_dts += sc->stts_data[i].duration * (uint64_t)sample_count;
-
-        if (current_dts > corrected_dts) {
-            int64_t drift = av_sat_sub64(current_dts, corrected_dts) / FFMAX(sample_count, 1);
-            uint32_t correction = (sc->stts_data[i].duration > drift) ? drift : sc->stts_data[i].duration - 1;
-            current_dts -= correction * (uint64_t)sample_count;
-            sc->stts_data[i].duration -= correction;
-        }
-
-        duration+=(int64_t)sc->stts_data[i].duration*(uint64_t)sc->stts_data[i].count;
-        total_sample_count+=sc->stts_data[i].count;
+    } else {
+        i = 0;
     }
 
     sc->stts_count = i;
@@ -4033,42 +4136,46 @@ static int mov_read_ctts(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (!sc->ctts_data)
         return AVERROR(ENOMEM);
 
-    for (i = 0; i < entries && !pb->eof_reached; i++) {
-        MOVCtts *ctts_data;
-        const size_t min_size_needed = (ctts_count + 1) * sizeof(MOVCtts);
-        const size_t requested_size =
-            min_size_needed > sc->ctts_allocated_size ?
-            FFMAX(min_size_needed, 2 * sc->ctts_allocated_size) :
-            min_size_needed;
-        int count    = avio_rb32(pb);
-        int duration = avio_rb32(pb);
+    {
+        uint8_t buf[8192];
+        const int trace = av_log_get_level() >= AV_LOG_TRACE;
+        MOVCtts *ctts_data = sc->ctts_data;
 
-        if (count <= 0) {
-            av_log(c->fc, AV_LOG_TRACE,
-                   "ignoring CTTS entry with count=%d duration=%d\n",
-                   count, duration);
-            continue;
+        for (i = 0; i < entries && !pb->eof_reached; ) {
+            unsigned int chunk = FFMIN(entries - i, (unsigned int)(sizeof(buf) / 8));
+            int got = avio_read(pb, buf, chunk * 8);
+            unsigned int n = got > 0 ? (unsigned int)got / 8 : 0;
+
+            for (unsigned int k = 0; k < n; k++, i++) {
+                const uint8_t *p = buf + k * 8;
+                int count    = (int)AV_RB32(p);
+                int duration = (int)AV_RB32(p + 4);
+
+                if (count <= 0) {
+                    if (trace)
+                        av_log(c->fc, AV_LOG_TRACE,
+                               "ignoring CTTS entry with count=%d duration=%d\n",
+                               count, duration);
+                    continue;
+                }
+
+                ctts_data[ctts_count].count  = count;
+                ctts_data[ctts_count].offset = duration;
+                ctts_count++;
+
+                if (trace)
+                    av_log(c->fc, AV_LOG_TRACE, "count=%d, duration=%d\n",
+                           count, duration);
+
+                if (i + 2 < entries)
+                    mov_update_dts_shift(sc, duration, c->fc);
+            }
+            if (got < (int)(chunk * 8)) {
+                if (!pb->eof_reached)
+                    avio_r8(pb);
+                break;
+            }
         }
-
-        if (ctts_count >= UINT_MAX / sizeof(MOVCtts) - 1)
-            return AVERROR(ENOMEM);
-
-        ctts_data = av_fast_realloc(sc->ctts_data, &sc->ctts_allocated_size, requested_size);
-
-        if (!ctts_data)
-            return AVERROR(ENOMEM);
-
-        sc->ctts_data = ctts_data;
-
-        ctts_data[ctts_count].count = count;
-        ctts_data[ctts_count].offset = duration;
-        ctts_count++;
-
-        av_log(c->fc, AV_LOG_TRACE, "count=%d, duration=%d\n",
-                count, duration);
-
-        if (i+2<entries)
-            mov_update_dts_shift(sc, duration, c->fc);
     }
 
     sc->ctts_count = ctts_count;
@@ -4936,20 +5043,21 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
         return -1;
 
     if (ctts) {
-        sc->tts_data = av_fast_realloc(NULL, &sc->tts_allocated_size,
-                                       sc->sample_count * sizeof(*sc->tts_data));
-        if (!sc->tts_data)
+        MOVTimeToSample *tts_data = av_fast_realloc(NULL, &sc->tts_allocated_size,
+                                                    sc->sample_count * sizeof(*sc->tts_data));
+        if (!tts_data)
             return -1;
-
-        memset(sc->tts_data, 0, sc->tts_allocated_size);
+        sc->tts_data = tts_data;
 
         for (int i = 0; i < sc->ctts_count &&
-                    idx < sc->sample_count; i++)
+                    idx < sc->sample_count; i++) {
+            int offset = sc->ctts_data[i].offset;
             for (int j = 0; j < sc->ctts_data[i].count &&
                         idx < sc->sample_count; j++) {
-                sc->tts_data[idx].offset = sc->ctts_data[i].offset;
-                sc->tts_data[idx++].count = 1;
+                tts_data[idx].offset = offset;
+                tts_data[idx++].count = 1;
             }
+        }
 
         sc->tts_count = idx;
     } else
@@ -4959,26 +5067,44 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
 
     idx = 0;
     if (stts) {
+        const unsigned int orig_tts_count = sc->tts_count;
         MOVTimeToSample *tts_data = av_fast_realloc(sc->tts_data, &sc->tts_allocated_size,
                                                     sc->sample_count * sizeof(*sc->tts_data));
         if (!tts_data)
             return -1;
 
-        if (!sc->tts_data)
-            memset(tts_data, 0, sc->tts_allocated_size);
         sc->tts_data = tts_data;
 
         for (int i = 0; i < sc->stts_count &&
-                    idx < sc->sample_count; i++)
+                    idx < sc->sample_count; i++) {
+            unsigned int dur = sc->stts_data[i].duration;
             for (int j = 0; j < sc->stts_data[i].count &&
                         idx < sc->sample_count; j++) {
-                sc->tts_data[idx].duration = sc->stts_data[i].duration;
-                sc->tts_data[idx++].count = 1;
+                tts_data[idx].duration = dur;
+                tts_data[idx].count = 1;
+                if (idx >= orig_tts_count)
+                    tts_data[idx].offset = 0;
+                idx++;
             }
+        }
 
-        sc->tts_count = FFMAX(sc->tts_count, idx);
-    } else
+        for (unsigned int k = idx; k < orig_tts_count; k++)
+            tts_data[k].duration = 0;
+        if (FFMAX(orig_tts_count, idx) * sizeof(*tts_data) < sc->tts_allocated_size) {
+            unsigned int done = FFMAX(orig_tts_count, idx);
+            memset(tts_data + done, 0, sc->tts_allocated_size - done * sizeof(*tts_data));
+        }
+        sc->tts_count = FFMAX(orig_tts_count, idx);
+    } else {
+        if (sc->tts_data) {
+            for (unsigned int k = 0; k < sc->tts_count; k++)
+                sc->tts_data[k].duration = 0;
+            if (sc->tts_count * sizeof(*sc->tts_data) < sc->tts_allocated_size)
+                memset(sc->tts_data + sc->tts_count, 0,
+                       sc->tts_allocated_size - sc->tts_count * sizeof(*sc->tts_data));
+        }
         sc->stts_count = 0;
+    }
     av_freep(&sc->stts_data);
     sc->stts_allocated_size = 0;
 
@@ -5152,9 +5278,10 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
                     e->size = sample_size;
                     e->min_distance = distance;
                     e->flags = keyframe ? AVINDEX_KEYFRAME : 0;
-                    av_log(mov->fc, AV_LOG_TRACE, "AVIndex stream %d, sample %u, offset %"PRIx64", dts %"PRId64", "
-                            "size %u, distance %u, keyframe %d\n", st->index, current_sample,
-                            current_offset, current_dts, sample_size, distance, keyframe);
+                    if (av_log_get_level() >= AV_LOG_TRACE)
+                        av_log(mov->fc, AV_LOG_TRACE, "AVIndex stream %d, sample %u, offset %"PRIx64", dts %"PRId64", "
+                                "size %u, distance %u, keyframe %d\n", st->index, current_sample,
+                                current_offset, current_dts, sample_size, distance, keyframe);
                     if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && sti->nb_index_entries < 100)
                         ff_rfps_add_frame(mov->fc, st, current_dts);
                 }
@@ -5268,9 +5395,10 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
                 e->size = size;
                 e->min_distance = 0;
                 e->flags = AVINDEX_KEYFRAME;
-                av_log(mov->fc, AV_LOG_TRACE, "AVIndex stream %d, chunk %u, offset %"PRIx64", dts %"PRId64", "
-                       "size %u, duration %u\n", st->index, i, current_offset, current_dts,
-                       size, samples);
+                if (av_log_get_level() >= AV_LOG_TRACE)
+                    av_log(mov->fc, AV_LOG_TRACE, "AVIndex stream %d, chunk %u, offset %"PRIx64", dts %"PRId64", "
+                           "size %u, duration %u\n", st->index, i, current_offset, current_dts,
+                           size, samples);
 
                 current_offset += size;
                 if (current_dts > INT64_MAX - samples)

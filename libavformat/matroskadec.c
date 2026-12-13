@@ -2028,6 +2028,247 @@ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
     }
 }
 
+/* Decode an EBML element ID VINT from memory without stripping its width marker bit. */
+static inline int ebml_buf_read_id(const uint8_t **pp, const uint8_t *end, uint32_t *id)
+{
+    const uint8_t *p = *pp;
+    uint8_t b;
+    int len;
+    uint32_t val;
+
+    if (p >= end)
+        return -1;
+    b = *p++;
+    if (!b)
+        return -1;
+    len = 8 - ff_log2_tab[b];
+    if (len > 4 || p + (len - 1) > end)
+        return -1;
+    val = b;
+    for (int k = 1; k < len; k++)
+        val = (val << 8) | *p++;
+    *pp = p;
+    *id = val;
+    return len;
+}
+
+/* Decode a bounded EBML size VINT from memory; returns -1 on unknown length or truncation. */
+static inline int ebml_buf_read_len(const uint8_t **pp, const uint8_t *end, uint64_t *len_out)
+{
+    const uint8_t *p = *pp;
+    uint8_t b;
+    int len;
+    uint64_t val;
+
+    if (p >= end)
+        return -1;
+    b = *p++;
+    if (!b)
+        return -1;
+    len = 8 - ff_log2_tab[b];
+    if (p + (len - 1) > end)
+        return -1;
+    val = b ^ (1 << ff_log2_tab[b]);
+    for (int k = 1; k < len; k++)
+        val = (val << 8) | *p++;
+    if (val + 1 == 1ULL << (7 * len))
+        return -1;
+    *pp = p;
+    *len_out = val;
+    return len;
+}
+
+static inline uint64_t ebml_buf_read_uint(const uint8_t *p, uint64_t size)
+{
+    uint64_t val = 0;
+    for (uint64_t i = 0; i < size; i++)
+        val = (val << 8) | p[i];
+    return val;
+}
+
+/* Scan buffered CUES bytes either to validate/count entries (commit=0) or populate stream indices (commit=1). */
+static int matroska_cues_scan_buf(MatroskaDemuxContext *matroska,
+                                  const uint8_t *buf, size_t size,
+                                  uint64_t *cue_points_out, uint64_t *pos_entries_out,
+                                  uint64_t *second_time_out,
+                                  int commit, uint64_t reserve_count)
+{
+    const uint8_t *p = buf;
+    const uint8_t *end = buf + size;
+    uint64_t cue_points = 0;
+    uint64_t pos_entries = 0;
+    uint64_t second_time = 0;
+    MatroskaTrack *last_track = NULL;
+    uint64_t reserved_mask = 0;
+
+    while (p < end) {
+        uint32_t id;
+        uint64_t elen;
+        const uint8_t *elem_end;
+
+        if (ebml_buf_read_id(&p, end, &id) < 0 ||
+            ebml_buf_read_len(&p, end, &elen) < 0 ||
+            elen > (uint64_t)(end - p))
+            return -1;
+        elem_end = p + elen;
+
+        if (id == MATROSKA_ID_POINTENTRY) {
+            uint64_t cue_time = 0;
+            int seen_cue_time = 0;
+            const uint8_t *cp = p;
+
+            while (cp < elem_end) {
+                uint32_t cid;
+                uint64_t clen;
+                const uint8_t *child_end;
+
+                if (ebml_buf_read_id(&cp, elem_end, &cid) < 0 ||
+                    ebml_buf_read_len(&cp, elem_end, &clen) < 0 ||
+                    clen > (uint64_t)(elem_end - cp))
+                    return -1;
+                child_end = cp + clen;
+
+                if (cid == MATROSKA_ID_CUETIME) {
+                    if (clen > 8)
+                        return -1;
+                    cue_time = ebml_buf_read_uint(cp, clen);
+                    if (cue_time > INT64_MAX)
+                        return -1;
+                    seen_cue_time = 1;
+                } else if (cid == MATROSKA_ID_CUETRACKPOSITION) {
+                    uint64_t track_num = 0;
+                    uint64_t cluster_pos = 0;
+                    const uint8_t *tp = cp;
+
+                    if (!seen_cue_time)
+                        return -1;
+
+                    while (tp < child_end) {
+                        uint32_t tid;
+                        uint64_t tlen;
+
+                        if (ebml_buf_read_id(&tp, child_end, &tid) < 0 ||
+                            ebml_buf_read_len(&tp, child_end, &tlen) < 0 ||
+                            tlen > (uint64_t)(child_end - tp))
+                            return -1;
+
+                        if (tid == MATROSKA_ID_CUETRACK) {
+                            if (tlen > 8)
+                                return -1;
+                            track_num = ebml_buf_read_uint(tp, tlen);
+                        } else if (tid == MATROSKA_ID_CUECLUSTERPOSITION) {
+                            if (tlen > 8)
+                                return -1;
+                            cluster_pos = ebml_buf_read_uint(tp, tlen);
+                            if (cluster_pos > (uint64_t)(INT64_MAX - matroska->segment_start))
+                                return -1;
+                        }
+                        tp += tlen;
+                    }
+
+                    if (commit) {
+                        MatroskaTrack *track;
+                        if (last_track && last_track->num == track_num) {
+                            track = last_track;
+                        } else {
+                            track = matroska_find_track_by_num(matroska, track_num);
+                            if (track)
+                                last_track = track;
+                        }
+                        if (track && track->stream) {
+                            AVStream *st = track->stream;
+                            FFStream *const sti = ffstream(st);
+                            if (reserve_count > 16 && (unsigned)st->index < 64 &&
+                                !(reserved_mask & (1ULL << st->index))) {
+                                reserved_mask |= (1ULL << st->index);
+                                if ((uint64_t)sti->nb_index_entries + reserve_count <
+                                    UINT_MAX / sizeof(AVIndexEntry)) {
+                                    AVIndexEntry *e = av_fast_realloc(sti->index_entries,
+                                                                      &sti->index_entries_allocated_size,
+                                                                      (size_t)(sti->nb_index_entries + reserve_count) *
+                                                                      sizeof(AVIndexEntry));
+                                    if (e)
+                                        sti->index_entries = e;
+                                }
+                            }
+                            av_add_index_entry(st,
+                                               (int64_t)(cluster_pos + matroska->segment_start),
+                                               (int64_t)cue_time, 0, 0,
+                                               AVINDEX_KEYFRAME);
+                        }
+                    }
+                    pos_entries++;
+                }
+                cp = child_end;
+            }
+            if (cue_points == 1)
+                second_time = cue_time;
+            cue_points++;
+        }
+        p = elem_end;
+    }
+
+    if (cue_points_out)
+        *cue_points_out = cue_points;
+    if (pos_entries_out)
+        *pos_entries_out = pos_entries;
+    if (second_time_out)
+        *second_time_out = second_time;
+    return 0;
+}
+
+/* Buffered fast-path for MATROSKA_ID_CUES; returns 0 if handled, 1 to use generic EBML parser. */
+static int matroska_parse_cues_fast(MatroskaDemuxContext *matroska, int64_t pos)
+{
+    AVIOContext *pb = matroska->ctx->pb;
+    uint32_t saved_id = matroska->current_id;
+    int64_t before_pos = avio_tell(pb);
+    uint8_t id_buf[4];
+    uint64_t cues_size = 0;
+    uint8_t *buf = NULL;
+    uint64_t cue_points = 0, pos_entries = 0, second_time = 0;
+    int ret, len_res;
+
+    if (pos < matroska->segment_start || !(pb->seekable & AVIO_SEEKABLE_NORMAL))
+        return 1;
+    if (avio_seek(pb, pos, SEEK_SET) != pos)
+        goto fallback;
+    if (ffio_read_size(pb, id_buf, 4) < 0 || AV_RB32(id_buf) != MATROSKA_ID_CUES)
+        goto fallback;
+    len_res = ebml_read_length(matroska, pb, &cues_size);
+    if (len_res < 0 || cues_size == EBML_UNKNOWN_LENGTH || !cues_size || cues_size > (16U << 20))
+        goto fallback;
+
+    buf = av_malloc((size_t)cues_size);
+    if (!buf)
+        goto fallback;
+    if (ffio_read_size(pb, buf, (size_t)cues_size) < 0)
+        goto fallback;
+
+    ret = matroska_cues_scan_buf(matroska, buf, (size_t)cues_size,
+                                 &cue_points, &pos_entries, &second_time, 0, 0);
+    if (ret < 0)
+        goto fallback;
+
+    if (cue_points >= 2) {
+        if ((double)second_time > 1E14 / matroska->time_scale) {
+            av_log(matroska->ctx, AV_LOG_WARNING, "Dropping apparently-broken index.\n");
+        } else {
+            matroska_cues_scan_buf(matroska, buf, (size_t)cues_size,
+                                   NULL, NULL, NULL, 1, pos_entries);
+        }
+    }
+
+    av_free(buf);
+    matroska_reset_status(matroska, saved_id, before_pos);
+    return 0;
+
+fallback:
+    av_free(buf);
+    matroska_reset_status(matroska, saved_id, before_pos);
+    return 1;
+}
+
 static void matroska_parse_cues(MatroskaDemuxContext *matroska) {
     int i;
 
@@ -2037,10 +2278,15 @@ static void matroska_parse_cues(MatroskaDemuxContext *matroska) {
     for (i = 0; i < matroska->num_level1_elems; i++) {
         MatroskaLevel1Element *elem = &matroska->level1_elems[i];
         if (elem->id == MATROSKA_ID_CUES && !elem->parsed) {
-            if (matroska_parse_seekhead_entry(matroska, elem->pos) < 0)
-                matroska->cues_parsing_deferred = -1;
-            elem->parsed = 1;
-            break;
+            if (matroska_parse_cues_fast(matroska, elem->pos) != 0) {
+                if (matroska_parse_seekhead_entry(matroska, elem->pos) < 0)
+                    matroska->cues_parsing_deferred = -1;
+                elem->parsed = 1;
+                matroska_add_index_entries(matroska);
+            } else {
+                elem->parsed = 1;
+            }
+            return;
         }
     }
 
