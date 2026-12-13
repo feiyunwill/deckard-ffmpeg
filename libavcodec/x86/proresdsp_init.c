@@ -33,6 +33,10 @@ void ff_prores_idct_put2_10_avx2(uint16_t *dst0, uint16_t *dst1, ptrdiff_t lines
                                  int16_t *block, const int16_t *qmat);
 void ff_prores_idct_put_12_avx2(uint16_t *dst, ptrdiff_t linesize,
                                 int16_t *block, const int16_t *qmat);
+void ff_prores_idct_put2_12_avx2(uint16_t *dst0, uint16_t *dst1, ptrdiff_t linesize,
+                                 int16_t *block, const int16_t *qmat);
+int  ff_prores_decode_ac_dual5_avx2_bmi2(ProresAcDualState *st);
+int  ff_prores_decode_ac_dual4_avx2_bmi2(ProresAcDualState *st);
 
 av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sample)
 {
@@ -57,7 +61,13 @@ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sampl
         if (EXTERNAL_AVX2(cpu_flags)) {
             dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
             dsp->idct_put = ff_prores_idct_put_12_avx2;
+            dsp->idct_put2 = ff_prores_idct_put2_12_avx2;
         }
+    }
+
+    if (EXTERNAL_AVX2_FAST(cpu_flags) && (cpu_flags & AV_CPU_FLAG_BMI2)) {
+        dsp->decode_ac_dual5 = ff_prores_decode_ac_dual5_avx2_bmi2;
+        dsp->decode_ac_dual4 = ff_prores_decode_ac_dual4_avx2_bmi2;
     }
 #endif /* ARCH_X86_64 */
 }
