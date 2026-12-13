@@ -211,10 +211,11 @@ void mpeg_motion_internal(MpegEncContext *s,
         pix_op[s->chroma_x_shift][uvdxy]
             (dest_cr, ptr_cr, uvlinesize, h >> s->chroma_y_shift);
     }
-    if (!is_mpeg12 && (CONFIG_H261_ENCODER || CONFIG_H261_DECODER) &&
-        s->out_format == FMT_H261) {
+#if CONFIG_H261_ENCODER || CONFIG_H261_DECODER
+    if (!is_mpeg12 && s->out_format == FMT_H261) {
         ff_h261_loop_filter(s);
     }
+#endif
 }
 /* apply one mpeg motion vector to the three components */
 static void mpeg_motion(MpegEncContext *s,

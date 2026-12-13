@@ -548,7 +548,8 @@ static int h263_decode_block(H263DecContext *const h, int16_t block[64],
         }
     } else if (h->c.mb_intra) {
         /* DC coef */
-        if (CONFIG_RV10_DECODER && h->c.codec_id == AV_CODEC_ID_RV10) {
+#if CONFIG_RV10_DECODER
+        if (h->c.codec_id == AV_CODEC_ID_RV10) {
             if (h->rv10_version == 3 && h->c.pict_type == AV_PICTURE_TYPE_I) {
                 int component = (n <= 3 ? 0 : n - 4 + 1);
                 level = h->last_dc[component];
@@ -568,6 +569,9 @@ static int h263_decode_block(H263DecContext *const h, int16_t block[64],
                     level = 128;
             }
         }else{
+#else
+        {
+#endif
             level = get_bits(&h->gb, 8);
             if((level&0x7F) == 0){
                 av_log(h->c.avctx, AV_LOG_ERROR, "illegal dc %d at %d %d\n",

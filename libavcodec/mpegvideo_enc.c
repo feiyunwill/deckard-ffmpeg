@@ -1939,7 +1939,8 @@ int ff_mpv_encode_picture(AVCodecContext *avctx, AVPacket *pkt,
         int growing_buffer = context_count == 1 && !s->data_partitioning;
         size_t pkt_size = 10000 + s->c.mb_width * s->c.mb_height *
                                   (growing_buffer ? 64 : (MAX_MB_BYTES + 100));
-        if (CONFIG_MJPEG_ENCODER && avctx->codec_id == AV_CODEC_ID_MJPEG) {
+#if CONFIG_MJPEG_ENCODER
+        if (avctx->codec_id == AV_CODEC_ID_MJPEG) {
             ret = ff_mjpeg_add_icc_profile_size(avctx, s->new_pic, &pkt_size);
             if (ret < 0)
                 return ret;
@@ -1947,6 +1948,7 @@ int ff_mpv_encode_picture(AVCodecContext *avctx, AVPacket *pkt,
             if (ret < 0)
                 return ret;
         }
+#endif
         if ((ret = ff_alloc_packet(avctx, pkt, pkt_size)) < 0)
             return ret;
         pkt->size = avctx->internal->byte_buffer_size - AV_INPUT_BUFFER_PADDING_SIZE;
@@ -1973,8 +1975,10 @@ vbv_retry:
 
         frame_end(m);
 
-       if ((CONFIG_MJPEG_ENCODER || CONFIG_AMV_ENCODER) && s->c.out_format == FMT_MJPEG)
+#if CONFIG_MJPEG_ENCODER || CONFIG_AMV_ENCODER
+       if (s->c.out_format == FMT_MJPEG)
             ff_mjpeg_encode_picture_trailer(&s->pb, m->header_bits);
+#endif
 
         if (avctx->rc_buffer_size) {
             RateControlContext *rcc = &m->rc_context;
@@ -2873,11 +2877,14 @@ static void write_slice_end(MPVEncContext *const s)
             ff_mpeg4_merge_partitions(s);
 
         ff_mpeg4_stuffing(&s->pb);
-    } else if ((CONFIG_MJPEG_ENCODER || CONFIG_AMV_ENCODER) &&
-               s->c.out_format == FMT_MJPEG) {
+#if CONFIG_MJPEG_ENCODER || CONFIG_AMV_ENCODER
+    } else if (s->c.out_format == FMT_MJPEG) {
         ff_mjpeg_encode_stuffing(s);
-    } else if (CONFIG_SPEEDHQ_ENCODER && s->c.out_format == FMT_SPEEDHQ) {
+#endif
+#if CONFIG_SPEEDHQ_ENCODER
+    } else if (s->c.out_format == FMT_SPEEDHQ) {
         ff_speedhq_end_slice(s);
+#endif
     }
 
     flush_put_bits(&s->pb);
@@ -3007,7 +3014,8 @@ static int encode_thread(AVCodecContext *c, void *arg){
     s->ptr_lastgob = s->pb.buf;
     for (int mb_y_order = s->c.start_mb_y; mb_y_order < s->c.end_mb_y; mb_y_order++) {
         int mb_y;
-        if (CONFIG_SPEEDHQ_ENCODER && s->c.codec_id == AV_CODEC_ID_SPEEDHQ) {
+#if CONFIG_SPEEDHQ_ENCODER
+        if (s->c.codec_id == AV_CODEC_ID_SPEEDHQ) {
             int first_in_slice;
             mb_y = ff_speedhq_mb_y_order_to_mb(mb_y_order, s->c.mb_height, &first_in_slice);
             if (first_in_slice && mb_y_order != s->c.start_mb_y)
@@ -3016,6 +3024,9 @@ static int encode_thread(AVCodecContext *c, void *arg){
         } else {
             mb_y = mb_y_order;
         }
+#else
+        mb_y = mb_y_order;
+#endif
         s->c.mb_x = 0;
         s->c.mb_y = mb_y;
 
@@ -3047,8 +3058,10 @@ static int encode_thread(AVCodecContext *c, void *arg){
             s->c.mb_y = mb_y;  // moved into loop, can get changed by H.261
             ff_update_block_index(&s->c, 8, 0, s->c.chroma_x_shift);
 
-            if (CONFIG_H261_ENCODER && s->c.codec_id == AV_CODEC_ID_H261)
+#if CONFIG_H261_ENCODER
+            if (s->c.codec_id == AV_CODEC_ID_H261)
                 ff_h261_reorder_mb_index(s);
+#endif
             xy      = s->c.mb_y * s->c.mb_stride + s->c.mb_x;
             mb_type = s->mb_type[xy];
 
@@ -3113,13 +3126,13 @@ static int encode_thread(AVCodecContext *c, void *arg){
                             ff_h263_mpeg4_reset_dc(s);
                         }
                     break;
+#if CONFIG_MPEG1VIDEO_ENCODER || CONFIG_MPEG2VIDEO_ENCODER
                     case AV_CODEC_ID_MPEG1VIDEO:
                     case AV_CODEC_ID_MPEG2VIDEO:
-                        if (CONFIG_MPEG1VIDEO_ENCODER || CONFIG_MPEG2VIDEO_ENCODER) {
-                            ff_mpeg1_encode_slice_header(s);
-                            ff_mpeg1_clean_buffers(s);
-                        }
+                        ff_mpeg1_encode_slice_header(s);
+                        ff_mpeg1_clean_buffers(s);
                     break;
+#endif
 #if CONFIG_H263P_ENCODER
                     case AV_CODEC_ID_H263P:
                         if (s->c.dc_val)

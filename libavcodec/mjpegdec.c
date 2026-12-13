@@ -1797,10 +1797,14 @@ int ff_mjpeg_decode_sos(MJpegDecodeContext *s)
     } else {
         if (s->lossless) {
             av_assert0(s->picture_ptr == s->picture);
-            if (CONFIG_JPEGLS_DECODER && s->ls) {
+#if CONFIG_JPEGLS_DECODER
+            if (s->ls) {
                 if ((ret = ff_jpegls_decode_picture(s)) < 0)
                     return ret;
             } else {
+#else
+            {
+#endif
                 if (s->rgb || s->bayer) {
                     if ((ret = ljpeg_decode_rgb_scan(s)) < 0)
                         return ret;

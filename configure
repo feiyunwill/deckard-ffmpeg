@@ -5171,6 +5171,8 @@ msvc_common_flags(){
             -std=c*)              echo /std:${flag#-std=};;
             # Common flags
             -fomit-frame-pointer) ;;
+            -flto*)               ;;
+            -O*)                  [ "$_flags_type" = "link" ] || echo $flag ;;
             -g)                   echo -Z7 ;;
             -fno-math-errno)      ;;
             -fno-common)          ;;
@@ -5197,6 +5199,7 @@ msvc_flags(){
     msvc_common_flags "$@"
     for flag; do
         case $flag in
+            -flto*)               if [ "$_flags_type" = "link" ]; then echo -LTCG; else echo -GL; fi ;;
             -Wall)                echo -W3 -wd4018 -wd4146 -wd4244 -wd4305     \
                                        -wd4554 -wd4267 ;;
             -Wextra)              echo -W4 -wd4244 -wd4127 -wd4018 -wd4389     \

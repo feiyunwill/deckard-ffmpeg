@@ -1047,8 +1047,10 @@ void mpv_reconstruct_mb_internal(MpegEncContext *s, int16_t block[12][64],
                     }
                 }
             } //fi gray
-        } else if (CONFIG_WMV2_DECODER) {
+#if CONFIG_WMV2_DECODER
+        } else {
             ff_wmv2_add_mb(s, block, dest_y, dest_cb, dest_cr);
+#endif
         }
     } else {
         /* Only MPEG-4 Simple Studio Profile is supported in > 8-bit mode.
