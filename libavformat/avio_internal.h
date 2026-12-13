@@ -19,6 +19,7 @@
 #ifndef AVFORMAT_AVIO_INTERNAL_H
 #define AVFORMAT_AVIO_INTERNAL_H
 
+#include "libavutil/buffer.h"
 #include "avio.h"
 
 #include "libavutil/log.h"
@@ -78,6 +79,14 @@ typedef struct FFIOContext {
      * is updated each time a successful writeout ends up further position-wise
      */
     int64_t written_output_size;
+
+    /**
+     * Reusable buffer pool for large packets (>= 1 MiB) on heap-allocated
+     * AVIOContexts, avoiding per-packet VirtualAlloc/mmap page-fault churn.
+     */
+    AVBufferPool *pkt_pool;
+    size_t        pkt_pool_size;
+    uint8_t       heap_allocated;
 } FFIOContext;
 
 static av_always_inline FFIOContext *ffiocontext(AVIOContext *ctx)

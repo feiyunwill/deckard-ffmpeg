@@ -120,6 +120,7 @@ AVIOContext *avio_alloc_context(
         return NULL;
     ffio_init_context(s, buffer, buffer_size, write_flag, opaque,
                   read_packet, write_packet, seek);
+    s->heap_allocated = 1;
     return &s->pub;
 }
 
@@ -127,6 +128,7 @@ void avio_context_free(AVIOContext **ps)
 {
     AVIOContext *s = *ps;
     if (s) {
+        av_buffer_pool_uninit(&ffiocontext(s)->pkt_pool);
         av_freep(&s->protocol_whitelist);
         av_freep(&s->protocol_blacklist);
     }
