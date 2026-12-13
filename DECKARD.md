@@ -43,7 +43,7 @@ Compared against stock MSVC `-O2` FFmpeg `release/9.1` (`0cad074`) + `dav1d 1.5.
 | Metric / Workload | Stock FFmpeg 9.1 | `deckard-ffmpeg` (PGO) | Improvement |
 |---|---:|---:|---:|
 | Total 6-DLL Footprint | `11.54 MiB` (`12,102,144 B`) | **`9.77 MiB`** (`10,243,584 B`) | **`-15.4%`** (`-1.86 MB`) |
-| Cold Open — 4K H.264 MP4 (`C0115.MP4`) | `115.43 ms` | **`3.06 ms`** | **`37.7x` faster** |
+| Cold Open — 4K H.264 MP4 (199 MB) | `115.43 ms` | **`3.06 ms`** | **`37.7x` faster** |
 | Cold Open — 13.9 GB 1080p MKV | `21.46 ms` | **`2.11 ms`** | **`10.2x` faster** |
 | Cold Open — 10.3 GB 4K x264 MKV | `9.31 ms` | **`1.07 ms`** | **`8.7x` faster** |
 | Cold Open — 26.4 GB MP4 (181k index entries) | `64.23 ms` | **`36.15 ms`** | **`1.78x` faster** |

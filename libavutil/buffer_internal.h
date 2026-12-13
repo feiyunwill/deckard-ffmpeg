@@ -88,6 +88,8 @@ typedef struct BufferPoolEntry {
 struct AVBufferPool {
     AVMutex mutex;
     BufferPoolEntry *pool;
+    BufferPoolEntry *pool_tail;
+    int fifo;
 
     /*
      * This is used to track when the pool is to be freed.
@@ -106,5 +108,7 @@ struct AVBufferPool {
     AVBufferRef* (*alloc2)(void *opaque, size_t size);
     void         (*pool_free)(void *opaque);
 };
+
+void ff_buffer_pool_set_fifo(AVBufferPool *pool);
 
 #endif /* AVUTIL_BUFFER_INTERNAL_H */

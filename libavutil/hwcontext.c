@@ -20,6 +20,7 @@
 
 #include "avassert.h"
 #include "buffer.h"
+#include "buffer_internal.h"
 #include "common.h"
 #include "frame_internal.h"
 #include "hwcontext.h"
@@ -382,6 +383,8 @@ int av_hwframe_ctx_init(AVBufferRef *ref)
 
     if (ctxi->pool_internal && !ctx->pool)
         ctx->pool = ctxi->pool_internal;
+    if (ctx->pool)
+        ff_buffer_pool_set_fifo(ctx->pool);
 
     /* preallocate the frames in the pool, if requested */
     if (ctx->initial_pool_size > 0) {

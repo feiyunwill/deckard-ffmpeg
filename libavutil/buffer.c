@@ -311,6 +311,23 @@ static void buffer_pool_flush(AVBufferPool *pool)
         buf->free(buf->opaque, buf->data);
         av_freep(&buf);
     }
+    pool->pool_tail = NULL;
+}
+
+void ff_buffer_pool_set_fifo(AVBufferPool *pool)
+{
+    BufferPoolEntry *tail;
+
+    if (!pool)
+        return;
+
+    ff_mutex_lock(&pool->mutex);
+    pool->fifo = 1;
+    tail = pool->pool;
+    while (tail && tail->next)
+        tail = tail->next;
+    pool->pool_tail = tail;
+    ff_mutex_unlock(&pool->mutex);
 }
 
 /*
@@ -354,8 +371,17 @@ static void pool_release_buffer(void *opaque, uint8_t *data)
         FF_ASAN_POISON(buf->data, pool->size);
 
     ff_mutex_lock(&pool->mutex);
-    buf->next = pool->pool;
-    pool->pool = buf;
+    if (pool->fifo) {
+        buf->next = NULL;
+        if (pool->pool_tail)
+            pool->pool_tail->next = buf;
+        else
+            pool->pool = buf;
+        pool->pool_tail = buf;
+    } else {
+        buf->next = pool->pool;
+        pool->pool = buf;
+    }
     ff_mutex_unlock(&pool->mutex);
 
     if (atomic_fetch_sub_explicit(&pool->refcount, 1, memory_order_acq_rel) == 1)
@@ -406,6 +432,8 @@ AVBufferRef *av_buffer_pool_get(AVBufferPool *pool)
                             pool_release_buffer, buf, 0);
         if (ret) {
             pool->pool = buf->next;
+            if (!pool->pool)
+                pool->pool_tail = NULL;
             buf->next = NULL;
             buf->buffer.flags_internal |= BUFFER_FLAG_NO_FREE;
             if (buf->free == av_buffer_default_free) {
