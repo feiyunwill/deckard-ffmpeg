@@ -491,9 +491,7 @@ static av_cold void h264_decode_flush(AVCodecContext *avctx)
 
     h->mb_y = 0;
     h->non_gray = 0;
-
-    ff_h264_free_tables(h);
-    h->context_initialized = 0;
+    h->nb_slice_ctx_queued = 0;
 
     if (FF_HW_HAS_CB(avctx, flush))
         FF_HW_SIMPLE_CALL(avctx, flush);
@@ -864,6 +862,7 @@ end:
      * causes problems for the first MB line, too.
      */
     if (!FIELD_PICTURE(h) && h->current_slice && h->enable_er &&
+        h->er.error_status_table && h->slice_table_base &&
         !ff_decode_skip_all_pixels(h->avctx)) {
 
         H264SliceContext *sl = h->slice_ctx;

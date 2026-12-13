@@ -787,8 +787,48 @@ int ff_dxva2_decode_uninit(AVCodecContext *avctx)
         IDirectXVideoDecoderService_Release(sctx->dxva2_service);
 #endif
 
+#ifdef _WIN32
+    if (sctx->wait_timer) {
+        CloseHandle(sctx->wait_timer);
+        sctx->wait_timer = NULL;
+    }
+    sctx->wait_timer_init = 0;
+#endif
+
     return 0;
 }
+
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+/* Adaptive E_PENDING wait using Win10 high-resolution timer (0.5 ms) instead of Sleep(2). */
+static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+{
+    if (sctx) {
+        if (!sctx->wait_timer_init) {
+            sctx->wait_timer_init = 1;
+            sctx->wait_timer = CreateWaitableTimerExW(NULL, NULL,
+                                                      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                      TIMER_ALL_ACCESS);
+        }
+        if (sctx->wait_timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -5000LL; /* 500 us */
+            if (SetWaitableTimer(sctx->wait_timer, &due, 0, NULL, NULL, FALSE)) {
+                WaitForSingleObject(sctx->wait_timer, 5);
+                return;
+            }
+        }
+    }
+    av_usleep(1000);
+}
+#else
+static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+{
+    av_usleep(2000);
+}
+#endif
 
 static void *get_surface(const AVCodecContext *avctx, const AVFrame *frame)
 {
@@ -997,10 +1037,10 @@ int ff_dxva2_common_end_frame(AVCodecContext *avctx, AVFrame *frame,
                                                  get_surface(avctx, frame),
                                                  NULL);
 #endif
-        if (hr != E_PENDING || ++runs > 50)
+        if (hr != E_PENDING || ++runs > 200)
             break;
         ff_dxva2_unlock(avctx);
-        av_usleep(2000);
+        dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx);
     } while(1);
 
     if (FAILED(hr)) {

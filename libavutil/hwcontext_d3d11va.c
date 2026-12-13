@@ -457,8 +457,10 @@ static int d3d11va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
     if (!s->staging_texture) {
         ID3D11Texture2D_GetDesc((ID3D11Texture2D *)texture, &desc);
         res = d3d11va_create_staging_texture(ctx, desc.Format);
-        if (res < 0)
+        if (res < 0) {
+            device_hwctx->unlock(device_hwctx->lock_ctx);
             return res;
+        }
     }
 
     staging = (ID3D11Resource *)s->staging_texture;

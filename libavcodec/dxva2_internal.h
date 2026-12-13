@@ -102,6 +102,11 @@ typedef struct FFDXVASharedContext {
     ID3D11Texture2D                *d3d11_texture;
 #endif
 
+#ifdef _WIN32
+    HANDLE                          wait_timer;
+    int                             wait_timer_init;
+#endif
+
 #if CONFIG_DXVA2
     IDirectXVideoDecoder           *dxva2_decoder;
     IDirectXVideoDecoderService    *dxva2_service;

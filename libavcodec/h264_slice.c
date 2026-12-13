@@ -238,27 +238,31 @@ static int alloc_picture(H264Context *h, H264Picture *pic)
         }
     }
 
-    if (!h->qscale_table_pool) {
-        ret = init_table_pools(h);
-        if (ret < 0)
-            goto fail;
-    }
+    if (!h->avctx->hwaccel ||
+        (h->avctx->export_side_data & (AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS |
+                                       AV_CODEC_EXPORT_DATA_MVS))) {
+        if (!h->qscale_table_pool) {
+            ret = init_table_pools(h);
+            if (ret < 0)
+                goto fail;
+        }
 
-    pic->qscale_table_base = av_refstruct_pool_get(h->qscale_table_pool);
-    pic->mb_type_base      = av_refstruct_pool_get(h->mb_type_pool);
-    if (!pic->qscale_table_base || !pic->mb_type_base)
-        goto fail;
-
-    pic->mb_type      = pic->mb_type_base + 2 * h->mb_stride + 1;
-    pic->qscale_table = pic->qscale_table_base + 2 * h->mb_stride + 1;
-
-    for (i = 0; i < 2; i++) {
-        pic->motion_val_base[i] = av_refstruct_pool_get(h->motion_val_pool);
-        pic->ref_index[i]       = av_refstruct_pool_get(h->ref_index_pool);
-        if (!pic->motion_val_base[i] || !pic->ref_index[i])
+        pic->qscale_table_base = av_refstruct_pool_get(h->qscale_table_pool);
+        pic->mb_type_base      = av_refstruct_pool_get(h->mb_type_pool);
+        if (!pic->qscale_table_base || !pic->mb_type_base)
             goto fail;
 
-        pic->motion_val[i] = pic->motion_val_base[i] + 4;
+        pic->mb_type      = pic->mb_type_base + 2 * h->mb_stride + 1;
+        pic->qscale_table = pic->qscale_table_base + 2 * h->mb_stride + 1;
+
+        for (i = 0; i < 2; i++) {
+            pic->motion_val_base[i] = av_refstruct_pool_get(h->motion_val_pool);
+            pic->ref_index[i]       = av_refstruct_pool_get(h->ref_index_pool);
+            if (!pic->motion_val_base[i] || !pic->ref_index[i])
+                goto fail;
+
+            pic->motion_val[i] = pic->motion_val_base[i] + 4;
+        }
     }
 
     pic->pps = av_refstruct_ref_c(h->ps.pps);
@@ -557,7 +561,7 @@ static int h264_frame_start(H264Context *h)
         h->slice_ctx[i].uvlinesize = h->cur_pic_ptr->f->linesize[1];
     }
 
-    if (CONFIG_ERROR_RESILIENCE && h->enable_er) {
+    if (CONFIG_ERROR_RESILIENCE && h->enable_er && !h->avctx->hwaccel && h->er.error_status_table) {
         ff_er_frame_start(&h->er);
         ff_h264_set_erpic(&h->er.last_pic, NULL);
         ff_h264_set_erpic(&h->er.next_pic, NULL);
@@ -1103,10 +1107,12 @@ static int h264_slice_header_init(H264Context *h)
     h->prev_interlaced_frame = 1;
 
     init_scan_tables(h);
-    ret = ff_h264_alloc_tables(h);
-    if (ret < 0) {
-        av_log(h->avctx, AV_LOG_ERROR, "Could not allocate memory\n");
-        goto fail;
+    if (!h->avctx->hwaccel) {
+        ret = ff_h264_alloc_tables(h);
+        if (ret < 0) {
+            av_log(h->avctx, AV_LOG_ERROR, "Could not allocate memory\n");
+            goto fail;
+        }
     }
 
     if (sps->bit_depth_luma < 8 || sps->bit_depth_luma > 14 ||
@@ -1125,13 +1131,15 @@ static int h264_slice_header_init(H264Context *h)
     h->chroma_format_idc          = sps->chroma_format_idc;
     h->bit_depth_luma             = sps->bit_depth_luma;
 
-    ff_h264dsp_init(&h->h264dsp, sps->bit_depth_luma,
-                    sps->chroma_format_idc);
-    ff_h264chroma_init(&h->h264chroma, sps->bit_depth_chroma);
-    ff_h264qpel_init(&h->h264qpel, sps->bit_depth_luma);
-    ff_h264_pred_init(&h->hpc, AV_CODEC_ID_H264, sps->bit_depth_luma,
-                      sps->chroma_format_idc);
-    ff_videodsp_init(&h->vdsp, sps->bit_depth_luma);
+    if (!h->avctx->hwaccel) {
+        ff_h264dsp_init(&h->h264dsp, sps->bit_depth_luma,
+                        sps->chroma_format_idc);
+        ff_h264chroma_init(&h->h264chroma, sps->bit_depth_chroma);
+        ff_h264qpel_init(&h->h264qpel, sps->bit_depth_luma);
+        ff_h264_pred_init(&h->hpc, AV_CODEC_ID_H264, sps->bit_depth_luma,
+                          sps->chroma_format_idc);
+        ff_videodsp_init(&h->vdsp, sps->bit_depth_luma);
+    }
 
     if (!HAVE_THREADS || !(h->avctx->active_thread_type & FF_THREAD_SLICE)) {
         ff_h264_slice_context_init(h, &h->slice_ctx[0]);
@@ -1140,9 +1148,11 @@ static int h264_slice_header_init(H264Context *h)
             H264SliceContext *sl = &h->slice_ctx[i];
 
             sl->h264               = h;
-            sl->intra4x4_pred_mode = h->intra4x4_pred_mode + i * 8 * 2 * h->mb_stride;
-            sl->mvd_table[0]       = h->mvd_table[0]       + i * 8 * 2 * h->mb_stride;
-            sl->mvd_table[1]       = h->mvd_table[1]       + i * 8 * 2 * h->mb_stride;
+            if (h->intra4x4_pred_mode) {
+                sl->intra4x4_pred_mode = h->intra4x4_pred_mode + i * 8 * 2 * h->mb_stride;
+                sl->mvd_table[0]       = h->mvd_table[0]       + i * 8 * 2 * h->mb_stride;
+                sl->mvd_table[1]       = h->mvd_table[1]       + i * 8 * 2 * h->mb_stride;
+            }
 
             ff_h264_slice_context_init(h, sl);
         }
@@ -1212,7 +1222,8 @@ static int h264_init_ps(H264Context *h, const H264SliceContext *sl, int first_sl
         h264_export_sps_params(h, sps, &needs_reinit);
     h->avctx->chroma_sample_location = sps->vui.chroma_location;
 
-    if (!h->context_initialized || must_reinit || needs_reinit) {
+    if (!h->context_initialized || must_reinit || needs_reinit ||
+        (!h->avctx->hwaccel && !h->slice_table_base)) {
         int flush_changes = h->context_initialized;
         h->context_initialized = 0;
         if (sl != h->slice_ctx) {
@@ -1717,12 +1728,14 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
     }
     /* Some macroblocks can be accessed before they're available in case
     * of lost slices, MBAFF or threading. */
-    if (FIELD_PICTURE(h)) {
-        for(i = (h->picture_structure == PICT_BOTTOM_FIELD); i<h->mb_height; i++)
-            memset(h->slice_table + i*h->mb_stride, -1, (h->mb_stride - (i+1==h->mb_height)) * sizeof(*h->slice_table));
-    } else {
-        memset(h->slice_table, -1,
-            (h->mb_height * h->mb_stride - 1) * sizeof(*h->slice_table));
+    if (h->slice_table) {
+        if (FIELD_PICTURE(h)) {
+            for(i = (h->picture_structure == PICT_BOTTOM_FIELD); i<h->mb_height; i++)
+                memset(h->slice_table + i*h->mb_stride, -1, (h->mb_stride - (i+1==h->mb_height)) * sizeof(*h->slice_table));
+        } else {
+            memset(h->slice_table, -1,
+                (h->mb_height * h->mb_stride - 1) * sizeof(*h->slice_table));
+        }
     }
 
     ret = ff_h264_init_poc(h->cur_pic_ptr->field_poc, &h->cur_pic_ptr->poc,
