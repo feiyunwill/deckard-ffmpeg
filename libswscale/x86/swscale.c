@@ -439,6 +439,98 @@ INPUT_PLANAR_RGBXX_A_DECL(rgbf32, sse4);
 INPUT_PLANAR_RGB_Y_ALL_DECL(avx2);
 INPUT_PLANAR_RGB_UV_ALL_DECL(avx2);
 INPUT_PLANAR_RGB_A_ALL_DECL(avx2);
+
+#if HAVE_AVX2_EXTERNAL
+#define PACKED32_FULL_DECL(name) \
+void ff_yuv2##name##32_full_X_avx2(SwsInternal *c, const int16_t *lumFilter, \
+                                   const int16_t **lumSrc, int lumFilterSize, \
+                                   const int16_t *chrFilter, const int16_t **chrUSrc, \
+                                   const int16_t **chrVSrc, int chrFilterSize, \
+                                   const int16_t **alpSrc, uint8_t *dest, int dstW, int y); \
+void ff_yuv2##name##32_full_2_avx2(SwsInternal *c, const int16_t *lumSrc[2], \
+                                   const int16_t *chrUSrc[2], const int16_t *chrVSrc[2], \
+                                   const int16_t *alpSrc[2], uint8_t *dest, int dstW, \
+                                   int yalpha, int uvalpha, int y); \
+void ff_yuv2##name##32_full_1_avx2(SwsInternal *c, const int16_t *lumSrc, \
+                                   const int16_t *chrUSrc[2], const int16_t *chrVSrc[2], \
+                                   const int16_t *alpSrc, uint8_t *dest, int dstW, \
+                                   int uvalpha, int y)
+
+PACKED32_FULL_DECL(bgrx);
+PACKED32_FULL_DECL(rgbx);
+PACKED32_FULL_DECL(xbgr);
+PACKED32_FULL_DECL(xrgb);
+
+void ff_yuv2p010l1_le_avx2(const int16_t *src, uint8_t *dest, int dstW,
+                           const uint8_t *dither, int offset);
+void ff_yuv2p010lX_le_avx2(const int16_t *filter, int filterSize,
+                           const int16_t **src, uint8_t *dest, int dstW,
+                           const uint8_t *dither, int offset);
+void ff_yuv2p010cX_le_avx2(enum AVPixelFormat dstFormat, const uint8_t *chrDither,
+                           const int16_t *chrFilter, int chrFilterSize,
+                           const int16_t **chrUSrc, const int16_t **chrVSrc,
+                           uint8_t *dest, int chrDstW);
+void ff_yuv2rgb_vfilter_half_avx2(const int16_t *lumFilter, const int16_t **lumSrc,
+                                  int lumFilterSize, const int16_t *chrFilter,
+                                  const int16_t **chrUSrc, const int16_t **chrVSrc,
+                                  int chrFilterSize, int16_t *yOut, int16_t *uOut,
+                                  int16_t *vOut, int pairStart, int pairEnd);
+
+static void yuv2rgbx32_X_avx2(SwsInternal *c, const int16_t *lumFilter,
+                              const int16_t **lumSrc, int lumFilterSize,
+                              const int16_t *chrFilter, const int16_t **chrUSrc,
+                              const int16_t **chrVSrc, int chrFilterSize,
+                              const int16_t **alpSrc, uint8_t *_dest, int dstW, int y)
+{
+    uint32_t *dest = (uint32_t *)_dest;
+    const int pairs = (dstW + 1) >> 1;
+    const int pairs_avx = pairs & ~7;
+    LOCAL_ALIGNED_32(int16_t, y_buf, [128]);
+    LOCAL_ALIGNED_32(int16_t, u_buf, [64]);
+    LOCAL_ALIGNED_32(int16_t, v_buf, [64]);
+    int i = 0;
+
+    while (i < pairs_avx) {
+        const int chunk = FFMIN(pairs_avx - i, 64);
+        ff_yuv2rgb_vfilter_half_avx2(lumFilter, lumSrc, lumFilterSize,
+                                     chrFilter, chrUSrc, chrVSrc, chrFilterSize,
+                                     y_buf, u_buf, v_buf, i, i + chunk);
+        for (int k = 0; k < chunk; k++) {
+            const int U = u_buf[k];
+            const int V = v_buf[k];
+            const uint32_t *r = (const uint32_t *)c->table_rV[V + YUVRGB_TABLE_HEADROOM];
+            const uint32_t *g = (const uint32_t *)(c->table_gU[U + YUVRGB_TABLE_HEADROOM] +
+                                                   c->table_gV[V + YUVRGB_TABLE_HEADROOM]);
+            const uint32_t *b = (const uint32_t *)c->table_bU[U + YUVRGB_TABLE_HEADROOM];
+            const int Y1 = y_buf[k * 2 + 0];
+            const int Y2 = y_buf[k * 2 + 1];
+            dest[(i + k) * 2 + 0] = r[Y1] + g[Y1] + b[Y1];
+            dest[(i + k) * 2 + 1] = r[Y2] + g[Y2] + b[Y2];
+        }
+        i += chunk;
+    }
+
+    for (; i < pairs; i++) {
+        int Y1 = 1 << 18, Y2 = 1 << 18, U = 1 << 18, V = 1 << 18;
+        const uint32_t *r, *g, *b;
+        for (int j = 0; j < lumFilterSize; j++) {
+            Y1 += lumSrc[j][i * 2 + 0] * (unsigned)lumFilter[j];
+            Y2 += lumSrc[j][i * 2 + 1] * (unsigned)lumFilter[j];
+        }
+        for (int j = 0; j < chrFilterSize; j++) {
+            U += chrUSrc[j][i] * (unsigned)chrFilter[j];
+            V += chrVSrc[j][i] * (unsigned)chrFilter[j];
+        }
+        Y1 >>= 19; Y2 >>= 19; U >>= 19; V >>= 19;
+        r = (const uint32_t *)c->table_rV[V + YUVRGB_TABLE_HEADROOM];
+        g = (const uint32_t *)(c->table_gU[U + YUVRGB_TABLE_HEADROOM] +
+                               c->table_gV[V + YUVRGB_TABLE_HEADROOM]);
+        b = (const uint32_t *)c->table_bU[U + YUVRGB_TABLE_HEADROOM];
+        dest[i * 2 + 0] = r[Y1] + g[Y1] + b[Y1];
+        dest[i * 2 + 1] = r[Y2] + g[Y2] + b[Y2];
+    }
+}
+#endif
 #endif
 
 #define RANGE_CONVERT_FUNCS(opt, bpc) do {                                  \
@@ -759,6 +851,54 @@ switch(c->dstBpc){ \
         default:
             break;
         }
+
+#if HAVE_AVX2_EXTERNAL
+        if (c->opts.dst_format == AV_PIX_FMT_P010LE) {
+            c->yuv2plane1 = ff_yuv2p010l1_le_avx2;
+            c->yuv2planeX = ff_yuv2p010lX_le_avx2;
+            c->yuv2nv12cX = ff_yuv2p010cX_le_avx2;
+        }
+
+        if (!c->needAlpha) {
+            if (c->opts.flags & SWS_FULL_CHR_H_INT) {
+                switch (c->opts.dst_format) {
+                case AV_PIX_FMT_BGRA:
+                    c->yuv2packed1 = ff_yuv2bgrx32_full_1_avx2;
+                    c->yuv2packed2 = ff_yuv2bgrx32_full_2_avx2;
+                    c->yuv2packedX = ff_yuv2bgrx32_full_X_avx2;
+                    break;
+                case AV_PIX_FMT_RGBA:
+                    c->yuv2packed1 = ff_yuv2rgbx32_full_1_avx2;
+                    c->yuv2packed2 = ff_yuv2rgbx32_full_2_avx2;
+                    c->yuv2packedX = ff_yuv2rgbx32_full_X_avx2;
+                    break;
+                case AV_PIX_FMT_ABGR:
+                    c->yuv2packed1 = ff_yuv2xbgr32_full_1_avx2;
+                    c->yuv2packed2 = ff_yuv2xbgr32_full_2_avx2;
+                    c->yuv2packedX = ff_yuv2xbgr32_full_X_avx2;
+                    break;
+                case AV_PIX_FMT_ARGB:
+                    c->yuv2packed1 = ff_yuv2xrgb32_full_1_avx2;
+                    c->yuv2packed2 = ff_yuv2xrgb32_full_2_avx2;
+                    c->yuv2packedX = ff_yuv2xrgb32_full_X_avx2;
+                    break;
+                default:
+                    break;
+                }
+            } else {
+                switch (c->opts.dst_format) {
+                case AV_PIX_FMT_BGRA:
+                case AV_PIX_FMT_RGBA:
+                case AV_PIX_FMT_ABGR:
+                case AV_PIX_FMT_ARGB:
+                    c->yuv2packedX = yuv2rgbx32_X_avx2;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+#endif
     }
 
 

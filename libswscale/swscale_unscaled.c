@@ -36,6 +36,12 @@
 #include "libavutil/pixdesc.h"
 #include "libavutil/avassert.h"
 #include "libavutil/avconfig.h"
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+#include "libavutil/x86/cpu.h"
+void ff_p010_shift_y_avx2(uint16_t *dst, const uint16_t *src, int w16, int shift);
+void ff_p010_interleave_uv_avx2(uint16_t *dst, const uint16_t *srcU,
+                                const uint16_t *srcV, int w16, int shiftU, int shiftV);
+#endif
 
 DECLARE_ALIGNED(8, static const uint8_t, dithers)[8][8][8]={
 {
@@ -295,6 +301,43 @@ static int planarToP01xWrapper(SwsInternal *c, const uint8_t *const src8[],
 
     av_assert0(!(srcStride[0] % 2 || srcStride[1] % 2 || srcStride[2] % 2 ||
                  dstStride[0] % 2 || dstStride[1] % 2));
+
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+    if (EXTERNAL_AVX2_FAST(av_get_cpu_flags()) &&
+        shift[0] >= 0 && shift[0] < 16 &&
+        shift[1] >= 0 && shift[1] < 16 &&
+        shift[2] >= 0 && shift[2] < 16) {
+        const int w = c->opts.src_w;
+        const int w16 = w & ~15;
+        const int cw = w / 2;
+        const int cw16 = cw & ~15;
+
+        for (y = 0; y < srcSliceH; y++) {
+            uint16_t *tdstY = dstY;
+            const uint16_t *tsrc0 = src[0];
+            ff_p010_shift_y_avx2(tdstY, tsrc0, w16, shift[0]);
+            for (x = w16; x < w; x++)
+                tdstY[x] = tsrc0[x] << shift[0];
+            src[0] += srcStride[0] / 2;
+            dstY += dstStride[0] / 2;
+
+            if (!(y & 1)) {
+                uint16_t *tdstUV = dstUV;
+                const uint16_t *tsrc1 = src[1];
+                const uint16_t *tsrc2 = src[2];
+                ff_p010_interleave_uv_avx2(tdstUV, tsrc1, tsrc2, cw16, shift[1], shift[2]);
+                for (x = cw16; x < cw; x++) {
+                    tdstUV[2 * x + 0] = tsrc1[x] << shift[1];
+                    tdstUV[2 * x + 1] = tsrc2[x] << shift[2];
+                }
+                src[1] += srcStride[1] / 2;
+                src[2] += srcStride[2] / 2;
+                dstUV += dstStride[1] / 2;
+            }
+        }
+        return srcSliceH;
+    }
+#endif
 
     for (y = 0; y < srcSliceH; y++) {
         uint16_t *tdstY = dstY;

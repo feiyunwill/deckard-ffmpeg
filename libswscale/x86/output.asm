@@ -92,6 +92,20 @@ yuv2nv21_shuffle_mask: times 2 db 4,  0, 12,  8, \
                                  -1, -1, -1, -1, \
                                  -1, -1, -1, -1
 yuv2nv12_permute_mask: dd 0, 4, 1, 2, 3, 5, 6, 7
+ALIGN 32
+pd_ff000000:           times 8 dd 0xFF000000
+pd_1shl21:             times 8 dd (1 << 21)
+pd_1shl18:             times 8 dd (1 << 18)
+pd_65536:              times 8 dd 65536
+pd_1023:               times 8 dd 1023
+pw_1023:               times 16 dw 1023
+pw_16_ymm:             times 16 dw 16
+pd_neg_128shl19:       times 8 dd -(128 << 19)
+pd_128shl7:            times 8 dd (128 << 7)
+pb_yuv2nv12_interleave: times 2 db 0, 4, 1, 5, 2, 6, 3, 7, \
+                                  -1, -1, -1, -1, -1, -1, -1, -1
+pb_yuv2nv21_interleave: times 2 db 4, 0, 5, 1, 6, 2, 7, 3, \
+                                  -1, -1, -1, -1, -1, -1, -1, -1
 
 SECTION .text
 
@@ -442,92 +456,122 @@ yuv2plane1_fn 16, 5, 3
 
 %if ARCH_X86_64
 %macro yuv2nv12cX_fn 1
-cglobal %1cX, 8, 11, 13, tmp1, dither, filter, filterSize, u, v, dst, dstWidth
+cglobal %1cX, 8, 12, 12, tmp1, dither, filter, filterSize, u, v, dst, dstWidth, x, j, tmp2, fsize2
+    test    dstWidthd, dstWidthd
+    jle     .ret
 
-    mov tmp1q, qword [ditherq]
-    movq xm0, tmp1q
-    ror tmp1q, 24
-    movq xm1, tmp1q
+    mov     tmp1q, qword [ditherq]
+    movq    xm0, tmp1q
+    ror     tmp1q, 24
+    movq    xm1, tmp1q
 
     pmovzxbd m0, xm0
-    pslld m0, m0, 12                        ; ditherLo
+    pslld   m0, 12                          ; U dither [d0..d7] << 12
     pmovzxbd m1, xm1
-    pslld m1, m1, 12                        ; ditherHi
+    pslld   m1, 12                          ; V dither [d3..d7,d0..d2] << 12
 
-    pxor m9, m9                             ; uint8_min dwords
-    mova m10, [pd_255]                      ; uint8_max dwords
-    mova m11, [%1_shuffle_mask]             ; shuffle_mask
-    mova m12, [yuv2nv12_permute_mask]       ; permute mask
+    pxor    m9, m9
+    mova    m10, [pd_255]
+    mova    m11, [pb_%{1}_interleave]
+    mov     fsize2d, filterSized
+    and     fsize2d, ~1
+    xor     xq, xq
 
-    DEFINE_ARGS tmp1, tmp2, filter, filterSize, u, v, dst, dstWidth
+.outer:
+    mova    m2, m0                          ; U[0..7]
+    mova    m3, m1                          ; V[0..7]
+    xor     jq, jq
+    cmp     jd, fsize2d
+    jge     .odd_tap
 
-    xor r8q, r8q
+.inner2:
+    vpbroadcastd m4, [filterq + jq*2]       ; packed (f_j, f_{j+1})
 
-nv12_outer_%1:
-    mova m2, m0                             ; resultLo
-    mova m3, m1                             ; resultHi
-    xor r9q, r9q
+    mov     tmp1q, [uq + jq*8]
+    mov     tmp2q, [uq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*2]
+    movu    xm6, [tmp2q + xq*2]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m2, m5
 
-nv12_inner_%1:
-    movsx r10d, word [filterq + (2 * r9q)]
-    movd xm4, r10d
-    vpbroadcastd m4, xm4                    ; filter
+    mov     tmp1q, [vq + jq*8]
+    mov     tmp2q, [vq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*2]
+    movu    xm6, [tmp2q + xq*2]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m3, m5
 
-    mov tmp1q, [uq + (gprsize * r9q)]
-    mova xm7, oword [tmp1q + 2 * r8q]
+    add     jq, 2
+    cmp     jd, fsize2d
+    jl      .inner2
 
-    mov tmp2q, [vq + (gprsize * r9q)]
-    mova xm8, oword [tmp2q + 2 * r8q]
+.odd_tap:
+    cmp     jd, filterSized
+    jge     .finish_px
+    movsx   tmp1d, word [filterq + jq*2]
+    movd    xm4, tmp1d
+    vpbroadcastd m4, xm4
 
-    punpcklwd xm5, xm7, xm8
-    pmovsxwd m5, xm5                        ; multiplicandsLo
-    punpckhwd xm6, xm7, xm8
-    pmovsxwd m6, xm6                        ; multiplicandsHi
+    mov     tmp1q, [uq + jq*8]
+    movu    xm5, [tmp1q + xq*2]
+    vpmovsxwd m5, xm5
+    pmulld  m5, m5, m4
+    paddd   m2, m5
 
-    pmulld m7, m5, m4                       ; mulResultLo
-    pmulld m8, m6, m4                       ; mulResultHi
-    paddd m2, m2, m7                        ; resultLo += mulResultLo
-    paddd m3, m3, m8                        ; resultHi += mulResultHi
+    mov     tmp1q, [vq + jq*8]
+    movu    xm6, [tmp1q + xq*2]
+    vpmovsxwd m6, xm6
+    pmulld  m6, m6, m4
+    paddd   m3, m6
 
-    inc r9d
-    cmp r9d, filterSized
-    jl nv12_inner_%1
-    ; end of inner loop
+.finish_px:
+    psrad   m2, 19
+    psrad   m3, 19
+    pmaxsd  m2, m9
+    pminsd  m2, m10
+    pmaxsd  m3, m9
+    pminsd  m3, m10
 
-    psrad m2, m2, 19
-    psrad m3, m3, 19
+    packssdw m2, m2, m3                     ; lane0: U0..3 V0..3 (w), lane1: U4..7 V4..7 (w)
+    packuswb m2, m2, m2                     ; lane0 lo8: U0..3 V0..3 (b), lane1 lo8: U4..7 V4..7 (b)
+    pshufb  m2, m11                         ; lane0 lo8: interleaved 0..3, lane1 lo8: interleaved 4..7
+    vextracti128 xm3, m2, 1
+    punpcklqdq xm2, xm3                     ; 16 interleaved UV bytes
 
-    ; Vectorized av_clip_uint8
-    pmaxsd m2, m2, m9
-    pmaxsd m3, m3, m9
-    pminsd m2, m2, m10
-    pminsd m3, m3, m10
+    lea     tmp1d, [xq + 8]
+    cmp     tmp1d, dstWidthd
+    jg      .tail
+    movu    [dstq], xm2
+    add     dstq, 16
+    add     xq, 8
+    cmp     xd, dstWidthd
+    jl      .outer
+    RET
 
-    ; At this point we have clamped uint8s arranged in this order:
-    ;     m2: u1  0  0  0  v1  0  0  0  [...]
-    ;     m3: u5  0  0  0  v5  0  0  0  [...]
-    ;
-    ; First, we shuffle the bytes to make the bytes semi-contiguous.
-    ; AVX-2 doesn't have cross-lane shuffling, so we'll end up with:
-    ;     m2: u1  v1  u2  v2  0  0  0  0  0  0  0  0  u3  v3  u4  v4
-    ;     m3: u5  v5  u6  v6  0  0  0  0  0  0  0  0  u7  v7  u8  v8
-    pshufb m2, m2, m11
-    pshufb m3, m3, m11
-
-    ; To fix the cross-lane shuffling issue, we'll then use cross-lane
-    ; permutation to combine the two segments
-    vpermd m2, m12, m2
-    vpermd m3, m12, m3
-
-    ; Now we have the final results in the lower 8 bytes of each register
-    movq [dstq], xm2
-    movq [dstq + 8], xm3
-
-    add r8d, 8
-    add dstq, 16
-
-    cmp r8d, dstWidthd
-    jl nv12_outer_%1
+.tail:
+    sub     dstWidthd, xd
+    test    dstWidthd, 4
+    jz      .rem2
+    movq    [dstq], xm2
+    psrldq  xm2, 8
+    add     dstq, 8
+.rem2:
+    test    dstWidthd, 2
+    jz      .rem1
+    movd    [dstq], xm2
+    psrldq  xm2, 4
+    add     dstq, 4
+.rem1:
+    test    dstWidthd, 1
+    jz      .ret
+    pextrw  [dstq], xm2, 0
+.ret:
     RET
 %endmacro
 
@@ -936,6 +980,813 @@ yuv2gbrp_fn_decl XMM, sse4
 
 %if HAVE_AVX2_EXTERNAL
 yuv2gbrp_fn_decl YMM, avx2
+
+;-----------------------------------------------------------------------------
+; AVX2 full-chroma packed 32-bit RGB writers (opaque alpha, 100% bit-exact
+; with yuv2rgb_full_{X,2,1}_c_template, paired-tap vpmaddwd + bounded tail).
+;-----------------------------------------------------------------------------
+%macro YUV_TO_PACKED32_MATRIX 1 ; format: bgrx | rgbx | xbgr | xrgb
+    psubd   m4, m10                         ; Y - y_offset
+    pmulld  m4, m4, m11                     ; (Y - y_offset) * y_coeff
+    paddd   m4, m9                          ; L = ... + (1 << 21)
+
+    pmulld  m0, m6, m12                     ; V * v2r
+    pmulld  m2, m5, m15                     ; U * u2b
+    pmulld  m5, m5, m14                     ; U * u2g
+    pmulld  m6, m6, m13                     ; V * v2g
+    paddd   m1, m5, m6
+    paddd   m0, m4                          ; R
+    paddd   m1, m4                          ; G
+    paddd   m2, m4                          ; B
+
+    pmaxsd  m0, m7
+    pminsd  m0, m8
+    pmaxsd  m1, m7
+    pminsd  m1, m8
+    pmaxsd  m2, m7
+    pminsd  m2, m8
+
+    psrld   m0, 22                          ; R in 0..255
+    psrld   m1, 22                          ; G in 0..255
+    psrld   m2, 22                          ; B in 0..255
+
+%ifidni %1, bgrx
+    pslld   m1, 8
+    pslld   m0, 16
+    por     m2, m1
+    por     m0, [pd_ff000000]
+    por     m0, m2
+%elifidni %1, rgbx
+    pslld   m1, 8
+    pslld   m2, 16
+    por     m0, m1
+    por     m2, [pd_ff000000]
+    por     m0, m2
+%elifidni %1, xbgr
+    pslld   m2, 8
+    pslld   m1, 16
+    pslld   m0, 24
+    por     m2, [pd_255]
+    por     m0, m1
+    por     m0, m2
+%elifidni %1, xrgb
+    pslld   m0, 8
+    pslld   m1, 16
+    pslld   m2, 24
+    por     m0, [pd_255]
+    por     m0, m1
+    por     m0, m2
+%endif
+%endmacro
+
+%macro PACKED32_BOUNDED_TAIL 2 ; dest_reg, count_reg (1..7 pixels in m0)
+    test    %{2}d, 4
+    jz      %%rem2
+    movu    [%{1}q], xm0
+    vextracti128 xm0, m0, 1
+    add     %{1}q, 16
+%%rem2:
+    test    %{2}d, 2
+    jz      %%rem1
+    movq    [%{1}q], xm0
+    psrldq  xm0, 8
+    add     %{1}q, 8
+%%rem1:
+    test    %{2}d, 1
+    jz      %%done
+    movd    [%{1}q], xm0
+%%done:
+    RET
+%endmacro
+
+%macro YUV2PACKED32_FULL_X_FN 1 ; bgrx | rgbx | xbgr | xrgb
+INIT_YMM avx2
+cglobal yuv2%{1}32_full_X, 12, 14, 16, ptr, lumFilter, lumSrcx, lumFilterSize, chrFilter, chrUSrcx, chrVSrcx, chrFilterSize, ptr2, dest, dstW, fsize2, x, j
+    test    dstWd, dstWd
+    jle     .ret
+
+    VBROADCASTSS m10, dword [ptrq + SwsInternal.yuv2rgb_y_offset]
+    VBROADCASTSS m11, dword [ptrq + SwsInternal.yuv2rgb_y_coeff]
+    VBROADCASTSS m12, dword [ptrq + SwsInternal.yuv2rgb_v2r_coeff]
+    VBROADCASTSS m13, dword [ptrq + SwsInternal.yuv2rgb_v2g_coeff]
+    VBROADCASTSS m14, dword [ptrq + SwsInternal.yuv2rgb_u2g_coeff]
+    VBROADCASTSS m15, dword [ptrq + SwsInternal.yuv2rgb_u2b_coeff]
+
+    pxor    m7, m7
+    mova    m8, [pd_yuv2gbrp16_upper30]
+    mova    m9, [pd_1shl21]
+    xor     xq, xq
+
+.loop_x:
+    mova    m4, [pd_yuv2gbrp_y_start]
+    mova    m5, [pd_yuv2gbrp_uv_start]
+    mova    m6, m5
+
+    mov     fsize2d, lumFilterSized
+    and     fsize2d, ~1
+    xor     jq, jq
+    cmp     jd, fsize2d
+    jge     .lum_odd
+
+.lum_pair:
+    vpbroadcastd m0, [lumFilterq + jq*2]
+    mov     ptrq,  [lumSrcxq + jq*8]
+    mov     ptr2q, [lumSrcxq + jq*8 + 8]
+    movu    xm1, [ptrq + xq*2]
+    movu    xm2, [ptr2q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m1, m0
+    paddd   m4, m1
+    add     jq, 2
+    cmp     jd, fsize2d
+    jl      .lum_pair
+
+.lum_odd:
+    cmp     jd, lumFilterSized
+    jge     .chr_start
+    movsx   ptrd, word [lumFilterq + jq*2]
+    movd    xm0, ptrd
+    vpbroadcastd m0, xm0
+    mov     ptrq, [lumSrcxq + jq*8]
+    movu    xm1, [ptrq + xq*2]
+    vpmovsxwd m1, xm1
+    pmulld  m1, m1, m0
+    paddd   m4, m1
+
+.chr_start:
+    mov     fsize2d, chrFilterSized
+    and     fsize2d, ~1
+    xor     jq, jq
+    cmp     jd, fsize2d
+    jge     .chr_odd
+
+.chr_pair:
+    vpbroadcastd m0, [chrFilterq + jq*2]
+    mov     ptrq,  [chrUSrcxq + jq*8]
+    mov     ptr2q, [chrUSrcxq + jq*8 + 8]
+    movu    xm1, [ptrq + xq*2]
+    movu    xm2, [ptr2q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m1, m0
+    paddd   m5, m1
+
+    mov     ptrq,  [chrVSrcxq + jq*8]
+    mov     ptr2q, [chrVSrcxq + jq*8 + 8]
+    movu    xm1, [ptrq + xq*2]
+    movu    xm2, [ptr2q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m1, m0
+    paddd   m6, m1
+
+    add     jq, 2
+    cmp     jd, fsize2d
+    jl      .chr_pair
+
+.chr_odd:
+    cmp     jd, chrFilterSized
+    jge     .convert
+    movsx   ptrd, word [chrFilterq + jq*2]
+    movd    xm0, ptrd
+    vpbroadcastd m0, xm0
+    mov     ptrq, [chrUSrcxq + jq*8]
+    movu    xm1, [ptrq + xq*2]
+    vpmovsxwd m1, xm1
+    pmulld  m1, m1, m0
+    paddd   m5, m1
+    mov     ptrq, [chrVSrcxq + jq*8]
+    movu    xm2, [ptrq + xq*2]
+    vpmovsxwd m2, xm2
+    pmulld  m2, m2, m0
+    paddd   m6, m2
+
+.convert:
+    psrad   m4, 10
+    psrad   m5, 10
+    psrad   m6, 10
+    YUV_TO_PACKED32_MATRIX %1
+
+    lea     ptrd, [xq + 8]
+    cmp     ptrd, dstWd
+    jg      .tail
+    movu    [destq + xq*4], m0
+    add     xq, 8
+    cmp     xd, dstWd
+    jl      .loop_x
+.ret:
+    RET
+
+.tail:
+    lea     destq, [destq + xq*4]
+    sub     dstWd, xd
+    PACKED32_BOUNDED_TAIL dest, dstW
+%endmacro
+
+%macro YUV2PACKED32_FULL_2_FN 1 ; bgrx | rgbx | xbgr | xrgb
+INIT_YMM avx2
+cglobal yuv2%{1}32_full_2, 9, 13, 16, 16, ptr, lumSrc, chrUSrc, chrVSrc, tmp, dest, dstW, yalpha, uvalpha, x, lum1, u1, v1
+    test    dstWd, dstWd
+    jle     .ret
+
+    VBROADCASTSS m10, dword [ptrq + SwsInternal.yuv2rgb_y_offset]
+    VBROADCASTSS m11, dword [ptrq + SwsInternal.yuv2rgb_y_coeff]
+    VBROADCASTSS m12, dword [ptrq + SwsInternal.yuv2rgb_v2r_coeff]
+    VBROADCASTSS m13, dword [ptrq + SwsInternal.yuv2rgb_v2g_coeff]
+    VBROADCASTSS m14, dword [ptrq + SwsInternal.yuv2rgb_u2g_coeff]
+    VBROADCASTSS m15, dword [ptrq + SwsInternal.yuv2rgb_u2b_coeff]
+
+    mov     tmpd, 4096
+    sub     tmpd, yalphad
+    shl     yalphad, 16
+    or      tmpd, yalphad
+    mov     [rsp + 0], tmpd                 ; (4096-yalpha) | (yalpha<<16)
+
+    mov     tmpd, 4096
+    sub     tmpd, uvalphad
+    shl     uvalphad, 16
+    or      tmpd, uvalphad
+    mov     [rsp + 4], tmpd                 ; (4096-uvalpha) | (uvalpha<<16)
+
+    mov     ptrq,    [lumSrcq]              ; lum0
+    mov     lum1q,   [lumSrcq + 8]          ; lum1
+    mov     lumSrcq, [chrUSrcq]             ; u0
+    mov     u1q,     [chrUSrcq + 8]         ; u1
+    mov     chrUSrcq,[chrVSrcq]             ; v0
+    mov     v1q,     [chrVSrcq + 8]         ; v1
+
+    pxor    m7, m7
+    mova    m8, [pd_yuv2gbrp16_upper30]
+    mova    m9, [pd_1shl21]
+    xor     xq, xq
+
+.loop_x:
+    vpbroadcastd m0, [rsp + 0]
+    movu    xm1, [ptrq + xq*2]
+    movu    xm2, [lum1q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m4, m1, m0
+    psrad   m4, 10
+
+    vpbroadcastd m0, [rsp + 4]
+    movu    xm1, [lumSrcq + xq*2]
+    movu    xm2, [u1q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m5, m1, m0
+    paddd   m5, [pd_neg_128shl19]
+    psrad   m5, 10
+
+    movu    xm1, [chrUSrcq + xq*2]
+    movu    xm2, [v1q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m6, m1, m0
+    paddd   m6, [pd_neg_128shl19]
+    psrad   m6, 10
+
+    YUV_TO_PACKED32_MATRIX %1
+
+    lea     tmpd, [xq + 8]
+    cmp     tmpd, dstWd
+    jg      .tail
+    movu    [destq + xq*4], m0
+    add     xq, 8
+    cmp     xd, dstWd
+    jl      .loop_x
+.ret:
+    RET
+
+.tail:
+    lea     destq, [destq + xq*4]
+    sub     dstWd, xd
+    PACKED32_BOUNDED_TAIL dest, dstW
+%endmacro
+
+%macro YUV2PACKED32_FULL_1_FN 1 ; bgrx | rgbx | xbgr | xrgb
+INIT_YMM avx2
+cglobal yuv2%{1}32_full_1, 8, 12, 16, 16, ptr, lum0, chrUSrc, chrVSrc, v1, dest, dstW, uvalpha, x, u0, v0, u1
+    test    dstWd, dstWd
+    jle     .ret
+
+    VBROADCASTSS m10, dword [ptrq + SwsInternal.yuv2rgb_y_offset]
+    VBROADCASTSS m11, dword [ptrq + SwsInternal.yuv2rgb_y_coeff]
+    VBROADCASTSS m12, dword [ptrq + SwsInternal.yuv2rgb_v2r_coeff]
+    VBROADCASTSS m13, dword [ptrq + SwsInternal.yuv2rgb_v2g_coeff]
+    VBROADCASTSS m14, dword [ptrq + SwsInternal.yuv2rgb_u2g_coeff]
+    VBROADCASTSS m15, dword [ptrq + SwsInternal.yuv2rgb_u2b_coeff]
+
+    mov     u0q, [chrUSrcq]
+    mov     v0q, [chrVSrcq]
+    pxor    m7, m7
+    mova    m8, [pd_yuv2gbrp16_upper30]
+    mova    m9, [pd_1shl21]
+    xor     xq, xq
+
+    test    uvalphad, uvalphad
+    jnz     .interp_uv
+
+.loop_x0:
+    movu    xm4, [lum0q + xq*2]
+    vpmovsxwd m4, xm4
+    pslld   m4, 2
+    movu    xm5, [u0q + xq*2]
+    vpmovsxwd m5, xm5
+    psubd   m5, [pd_128shl7]
+    pslld   m5, 2
+    movu    xm6, [v0q + xq*2]
+    vpmovsxwd m6, xm6
+    psubd   m6, [pd_128shl7]
+    pslld   m6, 2
+
+    YUV_TO_PACKED32_MATRIX %1
+
+    lea     ptrd, [xq + 8]
+    cmp     ptrd, dstWd
+    jg      .tail
+    movu    [destq + xq*4], m0
+    add     xq, 8
+    cmp     xd, dstWd
+    jl      .loop_x0
+    RET
+
+.interp_uv:
+    mov     u1q, [chrUSrcq + 8]
+    mov     v1q, [chrVSrcq + 8]
+    mov     ptrd, 4096
+    sub     ptrd, uvalphad
+    shl     uvalphad, 16
+    or      ptrd, uvalphad
+    mov     [rsp + 0], ptrd
+
+.loop_x1:
+    movu    xm4, [lum0q + xq*2]
+    vpmovsxwd m4, xm4
+    pslld   m4, 2
+
+    vpbroadcastd m0, [rsp + 0]
+    movu    xm1, [u0q + xq*2]
+    movu    xm2, [u1q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m5, m1, m0
+    paddd   m5, [pd_neg_128shl19]
+    psrad   m5, 10
+
+    movu    xm1, [v0q + xq*2]
+    movu    xm2, [v1q + xq*2]
+    punpckhwd xm3, xm1, xm2
+    punpcklwd xm1, xm1, xm2
+    vinserti128 m1, m1, xm3, 1
+    pmaddwd m6, m1, m0
+    paddd   m6, [pd_neg_128shl19]
+    psrad   m6, 10
+
+    YUV_TO_PACKED32_MATRIX %1
+
+    lea     ptrd, [xq + 8]
+    cmp     ptrd, dstWd
+    jg      .tail
+    movu    [destq + xq*4], m0
+    add     xq, 8
+    cmp     xd, dstWd
+    jl      .loop_x1
+.ret:
+    RET
+
+.tail:
+    lea     destq, [destq + xq*4]
+    sub     dstWd, xd
+    PACKED32_BOUNDED_TAIL dest, dstW
+%endmacro
+
+YUV2PACKED32_FULL_X_FN bgrx
+YUV2PACKED32_FULL_X_FN rgbx
+YUV2PACKED32_FULL_X_FN xbgr
+YUV2PACKED32_FULL_X_FN xrgb
+
+YUV2PACKED32_FULL_2_FN bgrx
+YUV2PACKED32_FULL_2_FN rgbx
+YUV2PACKED32_FULL_2_FN xbgr
+YUV2PACKED32_FULL_2_FN xrgb
+
+YUV2PACKED32_FULL_1_FN bgrx
+YUV2PACKED32_FULL_1_FN rgbx
+YUV2PACKED32_FULL_1_FN xbgr
+YUV2PACKED32_FULL_1_FN xrgb
+
+;-----------------------------------------------------------------------------
+; AVX2 P010LE vertical scalers (l1, lX, cX) & unscaled YUV420P10LE->P010LE
+;-----------------------------------------------------------------------------
+INIT_YMM avx2
+cglobal yuv2p010l1_le, 3, 5, 4, src, dst, dstW, x, tmp
+    test    dstWd, dstWd
+    jle     .ret
+    pxor    m1, m1
+    mova    m2, [pw_16_ymm]
+    mova    m3, [pw_1023]
+    xor     xq, xq
+.loop:
+    movu    m0, [srcq + xq*2]
+    paddsw  m0, m2
+    psraw   m0, 5
+    pmaxsw  m0, m1
+    pminsw  m0, m3
+    psllw   m0, 6
+    lea     tmpd, [xq + 16]
+    cmp     tmpd, dstWd
+    jg      .tail
+    movu    [dstq + xq*2], m0
+    add     xq, 16
+    cmp     xd, dstWd
+    jl      .loop
+.ret:
+    RET
+.tail:
+    lea     dstq, [dstq + xq*2]
+    sub     dstWd, xd
+    test    dstWd, 8
+    jz      .rem4
+    movu    [dstq], xm0
+    vextracti128 xm0, m0, 1
+    add     dstq, 16
+.rem4:
+    test    dstWd, 4
+    jz      .rem2
+    movq    [dstq], xm0
+    psrldq  xm0, 8
+    add     dstq, 8
+.rem2:
+    test    dstWd, 2
+    jz      .rem1
+    movd    [dstq], xm0
+    psrldq  xm0, 4
+    add     dstq, 4
+.rem1:
+    test    dstWd, 1
+    jz      .ret
+    pextrw  [dstq], xm0, 0
+    RET
+
+INIT_YMM avx2
+cglobal yuv2p010lX_le, 5, 10, 10, filter, filterSize, src, dst, dstW, x, j, tmp1, tmp2, fsize2
+    test    dstWd, dstWd
+    jle     .ret
+    mova    m0, [pd_65536]
+    pxor    m8, m8
+    mova    m9, [pd_1023]
+    mov     fsize2d, filterSized
+    and     fsize2d, ~1
+    xor     xq, xq
+.outer:
+    mova    m2, m0
+    xor     jq, jq
+    cmp     jd, fsize2d
+    jge     .odd
+.inner2:
+    vpbroadcastd m4, [filterq + jq*2]
+    mov     tmp1q, [srcq + jq*8]
+    mov     tmp2q, [srcq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*2]
+    movu    xm6, [tmp2q + xq*2]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m2, m5
+    add     jq, 2
+    cmp     jd, fsize2d
+    jl      .inner2
+.odd:
+    cmp     jd, filterSized
+    jge     .finish
+    movsx   tmp1d, word [filterq + jq*2]
+    movd    xm4, tmp1d
+    vpbroadcastd m4, xm4
+    mov     tmp1q, [srcq + jq*8]
+    movu    xm5, [tmp1q + xq*2]
+    vpmovsxwd m5, xm5
+    pmulld  m5, m5, m4
+    paddd   m2, m5
+.finish:
+    psrad   m2, 17
+    pmaxsd  m2, m8
+    pminsd  m2, m9
+    pslld   m2, 6
+    packusdw m2, m2, m2
+    vpermq  m2, m2, 0xD8
+    lea     tmp1d, [xq + 8]
+    cmp     tmp1d, dstWd
+    jg      .tail
+    movu    [dstq + xq*2], xm2
+    add     xq, 8
+    cmp     xd, dstWd
+    jl      .outer
+.ret:
+    RET
+.tail:
+    lea     dstq, [dstq + xq*2]
+    sub     dstWd, xd
+    test    dstWd, 4
+    jz      .rem2
+    movq    [dstq], xm2
+    psrldq  xm2, 8
+    add     dstq, 8
+.rem2:
+    test    dstWd, 2
+    jz      .rem1
+    movd    [dstq], xm2
+    psrldq  xm2, 4
+    add     dstq, 4
+.rem1:
+    test    dstWd, 1
+    jz      .ret
+    pextrw  [dstq], xm2, 0
+    RET
+
+INIT_YMM avx2
+cglobal yuv2p010cX_le, 8, 12, 11, tmp1, dither, filter, filterSize, u, v, dst, dstW, x, j, tmp2, fsize2
+    test    dstWd, dstWd
+    jle     .ret
+    mova    m0, [pd_65536]
+    pxor    m9, m9
+    mova    m10, [pd_1023]
+    mov     fsize2d, filterSized
+    and     fsize2d, ~1
+    xor     xq, xq
+.outer:
+    mova    m2, m0
+    mova    m3, m0
+    xor     jq, jq
+    cmp     jd, fsize2d
+    jge     .odd
+.inner2:
+    vpbroadcastd m4, [filterq + jq*2]
+    mov     tmp1q, [uq + jq*8]
+    mov     tmp2q, [uq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*2]
+    movu    xm6, [tmp2q + xq*2]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m2, m5
+
+    mov     tmp1q, [vq + jq*8]
+    mov     tmp2q, [vq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*2]
+    movu    xm6, [tmp2q + xq*2]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m3, m5
+
+    add     jq, 2
+    cmp     jd, fsize2d
+    jl      .inner2
+.odd:
+    cmp     jd, filterSized
+    jge     .finish
+    movsx   tmp1d, word [filterq + jq*2]
+    movd    xm4, tmp1d
+    vpbroadcastd m4, xm4
+    mov     tmp1q, [uq + jq*8]
+    movu    xm5, [tmp1q + xq*2]
+    vpmovsxwd m5, xm5
+    pmulld  m5, m5, m4
+    paddd   m2, m5
+    mov     tmp1q, [vq + jq*8]
+    movu    xm6, [tmp1q + xq*2]
+    vpmovsxwd m6, xm6
+    pmulld  m6, m6, m4
+    paddd   m3, m6
+.finish:
+    psrad   m2, 17
+    psrad   m3, 17
+    pmaxsd  m2, m9
+    pminsd  m2, m10
+    pmaxsd  m3, m9
+    pminsd  m3, m10
+    pslld   m2, 6
+    pslld   m3, 6
+    packusdw m2, m2, m2
+    packusdw m3, m3, m3
+    vpermq  m2, m2, 0xD8
+    vpermq  m3, m3, 0xD8
+    punpckhwd xm4, xm2, xm3
+    punpcklwd xm2, xm2, xm3
+    vinserti128 m2, m2, xm4, 1
+    lea     tmp1d, [xq + 8]
+    cmp     tmp1d, dstWd
+    jg      .tail
+    movu    [dstq + xq*4], m2
+    add     xq, 8
+    cmp     xd, dstWd
+    jl      .outer
+.ret:
+    RET
+.tail:
+    lea     dstq, [dstq + xq*4]
+    sub     dstWd, xd
+    test    dstWd, 4
+    jz      .rem2
+    movu    [dstq], xm2
+    vextracti128 xm2, m2, 1
+    add     dstq, 16
+.rem2:
+    test    dstWd, 2
+    jz      .rem1
+    movq    [dstq], xm2
+    psrldq  xm2, 8
+    add     dstq, 8
+.rem1:
+    test    dstWd, 1
+    jz      .ret
+    movd    [dstq], xm2
+    RET
+
+; void ff_p010_shift_y_avx2(uint16_t *dst, const uint16_t *src, int w16, int shift)
+INIT_YMM avx2
+cglobal p010_shift_y, 4, 5, 2, dst, src, w16, shift, x
+    movd    xm1, shiftd
+    xor     xq, xq
+    cmp     xd, w16d
+    jge     .ret
+.loop:
+    movu    m0, [srcq + xq*2]
+    psllw   m0, m0, xm1
+    movu    [dstq + xq*2], m0
+    add     xq, 16
+    cmp     xd, w16d
+    jl      .loop
+.ret:
+    RET
+
+; void ff_p010_interleave_uv_avx2(uint16_t *dst, const uint16_t *srcU,
+;                                 const uint16_t *srcV, int w16, int shiftU, int shiftV)
+INIT_YMM avx2
+cglobal p010_interleave_uv, 6, 7, 6, dst, srcU, srcV, w16, shiftU, shiftV, x
+    movd    xm4, shiftUd
+    movd    xm5, shiftVd
+    xor     xq, xq
+    cmp     xd, w16d
+    jge     .ret
+.loop:
+    movu    m0, [srcUq + xq*2]
+    movu    m1, [srcVq + xq*2]
+    psllw   m0, m0, xm4
+    psllw   m1, m1, xm5
+    punpcklwd m2, m0, m1                    ; lo0..3 | lo8..11
+    punpckhwd m3, m0, m1                    ; lo4..7 | lo12..15
+    vperm2i128 m0, m2, m3, 0x20             ; pairs 0..7
+    vperm2i128 m1, m2, m3, 0x31             ; pairs 8..15
+    movu    [dstq + xq*4], m0
+    movu    [dstq + xq*4 + 32], m1
+    add     xq, 16
+    cmp     xd, w16d
+    jl      .loop
+.ret:
+    RET
+
+;-----------------------------------------------------------------------------
+; AVX2 paired-tap vertical filter for half-chroma packed RGB (yuv2rgbx32_X)
+; Processes chroma pairs [pairStart, pairEnd) (count must be multiple of 8).
+;-----------------------------------------------------------------------------
+INIT_YMM avx2
+cglobal yuv2rgb_vfilter_half, 12, 15, 8, lumFilter, lumSrc, lumFilterSize, chrFilter, chrUSrc, chrVSrc, chrFilterSize, yOut, uOut, vOut, x, pairEnd, j, tmp1, tmp2
+    mov     xd, xd                          ; zero-extend 32-bit pairStart from Win64 stack slot
+    cmp     xd, pairEndd
+    jge     .ret
+    mova    m0, [pd_1shl18]
+.outer:
+    mova    m2, m0                          ; Y[0..7]
+    mova    m3, m0                          ; Y[8..15]
+    xor     jq, jq
+    lea     tmp1d, [jq + 1]
+    cmp     tmp1d, lumFilterSized
+    jge     .lum_odd
+.lum_pair:
+    vpbroadcastd m4, [lumFilterq + jq*2]
+    mov     tmp1q, [lumSrcq + jq*8]
+    mov     tmp2q, [lumSrcq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*4]
+    movu    xm6, [tmp2q + xq*4]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m2, m5
+
+    movu    xm5, [tmp1q + xq*4 + 16]
+    movu    xm6, [tmp2q + xq*4 + 16]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m3, m5
+
+    add     jq, 2
+    lea     tmp1d, [jq + 1]
+    cmp     tmp1d, lumFilterSized
+    jl      .lum_pair
+.lum_odd:
+    cmp     jd, lumFilterSized
+    jge     .lum_store
+    movsx   tmp1d, word [lumFilterq + jq*2]
+    movd    xm4, tmp1d
+    vpbroadcastd m4, xm4
+    mov     tmp1q, [lumSrcq + jq*8]
+    movu    xm5, [tmp1q + xq*4]
+    vpmovsxwd m5, xm5
+    pmulld  m5, m5, m4
+    paddd   m2, m5
+    movu    xm6, [tmp1q + xq*4 + 16]
+    vpmovsxwd m6, xm6
+    pmulld  m6, m6, m4
+    paddd   m3, m6
+.lum_store:
+    psrad   m2, 19
+    psrad   m3, 19
+    packssdw m2, m2, m3
+    vpermq  m2, m2, 0xD8
+    movu    [yOutq], m2
+    add     yOutq, 32
+
+    mova    m2, m0                          ; U[0..7]
+    mova    m3, m0                          ; V[0..7]
+    xor     jq, jq
+    lea     tmp1d, [jq + 1]
+    cmp     tmp1d, chrFilterSized
+    jge     .chr_odd
+.chr_pair:
+    vpbroadcastd m4, [chrFilterq + jq*2]
+    mov     tmp1q, [chrUSrcq + jq*8]
+    mov     tmp2q, [chrUSrcq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*2]
+    movu    xm6, [tmp2q + xq*2]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m2, m5
+
+    mov     tmp1q, [chrVSrcq + jq*8]
+    mov     tmp2q, [chrVSrcq + jq*8 + 8]
+    movu    xm5, [tmp1q + xq*2]
+    movu    xm6, [tmp2q + xq*2]
+    punpckhwd xm7, xm5, xm6
+    punpcklwd xm5, xm5, xm6
+    vinserti128 m5, m5, xm7, 1
+    pmaddwd m5, m4
+    paddd   m3, m5
+
+    add     jq, 2
+    lea     tmp1d, [jq + 1]
+    cmp     tmp1d, chrFilterSized
+    jl      .chr_pair
+.chr_odd:
+    cmp     jd, chrFilterSized
+    jge     .chr_store
+    movsx   tmp1d, word [chrFilterq + jq*2]
+    movd    xm4, tmp1d
+    vpbroadcastd m4, xm4
+    mov     tmp1q, [chrUSrcq + jq*8]
+    movu    xm5, [tmp1q + xq*2]
+    vpmovsxwd m5, xm5
+    pmulld  m5, m5, m4
+    paddd   m2, m5
+    mov     tmp1q, [chrVSrcq + jq*8]
+    movu    xm6, [tmp1q + xq*2]
+    vpmovsxwd m6, xm6
+    pmulld  m6, m6, m4
+    paddd   m3, m6
+.chr_store:
+    psrad   m2, 19
+    psrad   m3, 19
+    packssdw m2, m2, m2
+    packssdw m3, m3, m3
+    vpermq  m2, m2, 0xD8
+    vpermq  m3, m3, 0xD8
+    movu    [uOutq], xm2
+    movu    [vOutq], xm3
+    add     uOutq, 16
+    add     vOutq, 16
+
+    add     xq, 8
+    cmp     xd, pairEndd
+    jl      .outer
+.ret:
+    RET
 %endif
 
 %endif ; ARCH_X86_64
