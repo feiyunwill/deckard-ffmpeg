@@ -550,6 +550,7 @@ struct SeekSample {
     int pktsSent = 0;
     int pktsSkipped = 0;
     int framesOut = 0;
+    int staleDropped = 0;
     double firstPtsLeadSec = 0.0;
     bool ok = false;
 };
@@ -583,7 +584,9 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
     res.flushMs = ElapsedMs(tAfterSeek, tAfterFlush);
 
     const double refineSkipMargin = std::max(0.15, 4.0 / std::max(1.0, mr.fps));
+    const double staleGuardMargin = std::max(0.25, 6.0 / std::max(1.0, mr.fps));
     bool gotFirstPts = false;
+    bool sawPreTargetPkt = false;
     bool reached = false;
     bool eofReached = false;
     int keyPktsSent = 0;
@@ -607,6 +610,11 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                 double pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
                                  ? static_cast<double>(frame->best_effort_timestamp - origin) * tb
                                  : targetSec;
+                if (!keyframeOnly && sawPreTargetPkt && !gotFirstPts && pts > targetSec + staleGuardMargin) {
+                    ++res.staleDropped;
+                    av_frame_unref(frame);
+                    continue;
+                }
                 if (!gotFirstPts) {
                     gotFirstPts = true;
                     res.firstPtsLeadSec = targetSec - pts;
@@ -629,9 +637,13 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
         }
 
         bool refineDiscard = false;
-        if (useRefineDiscard && !keyframeOnly && (pkt->flags & AV_PKT_FLAG_KEY) == 0 && pkt->pts != AV_NOPTS_VALUE) {
+        if (pkt->pts != AV_NOPTS_VALUE) {
             const double pktPts = static_cast<double>(pkt->pts - origin) * tb;
-            if (pktPts >= 0.0 && pktPts + refineSkipMargin < targetSec) {
+            if (pktPts + tol < targetSec) {
+                sawPreTargetPkt = true;
+            }
+            if (useRefineDiscard && !keyframeOnly && (pkt->flags & AV_PKT_FLAG_KEY) == 0 &&
+                pktPts >= 0.0 && pktPts + refineSkipMargin < targetSec) {
                 refineDiscard = true;
             }
         }
@@ -652,6 +664,11 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                 double pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
                                  ? static_cast<double>(frame->best_effort_timestamp - origin) * tb
                                  : targetSec;
+                if (!keyframeOnly && sawPreTargetPkt && !gotFirstPts && pts > targetSec + staleGuardMargin) {
+                    ++res.staleDropped;
+                    av_frame_unref(frame);
+                    continue;
+                }
                 if (!gotFirstPts) {
                     gotFirstPts = true;
                     res.firstPtsLeadSec = targetSec - pts;
@@ -675,6 +692,11 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
             double pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
                              ? static_cast<double>(frame->best_effort_timestamp - origin) * tb
                              : targetSec;
+            if (!keyframeOnly && sawPreTargetPkt && !gotFirstPts && pts > targetSec + staleGuardMargin) {
+                ++res.staleDropped;
+                av_frame_unref(frame);
+                continue;
+            }
             if (!gotFirstPts) {
                 gotFirstPts = true;
                 res.firstPtsLeadSec = targetSec - pts;
@@ -914,12 +936,14 @@ int wmain(int argc, wchar_t** argv) {
 
         // 4) Backward Scrub Burst (rapid backward steps + reversals around 50% of film)
         std::vector<double> bwTotals, bwSeeks, bwDecs;
+        int bwStaleDropped = 0;
         double baseT = std::max(2.0, sessOpen.durationSec * 0.50);
         const double bwOffsets[] = {0.0, -0.4, -0.9, -1.6, -2.5, -2.1, -3.4, -4.8, -4.3, -6.0, -7.8, -7.2, -9.1, -11.0, -12.5};
         for (int r = 0; r < std::min(runs, 3); ++r) {
             for (double off : bwOffsets) {
                 double t = std::clamp(baseT + off, 0.0, std::max(0.0, sessOpen.durationSec - 0.5));
                 SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, gpuSync, pkt, frame);
+                bwStaleDropped += s.staleDropped;
                 if (s.ok) {
                     bwTotals.push_back(s.totalMs);
                     bwSeeks.push_back(s.seekMs);
@@ -928,9 +952,15 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         Stats sBw = ComputeStats(bwTotals);
-        std::printf("BACKWARD_SCRUB:  med=%7.2f  p95=%7.2f  min=%7.2f  max=%7.2f  (seek=%.2f dec=%.2f) [n=%zu]\n",
-                    sBw.median, sBw.p95, sBw.min, sBw.max,
-                    ComputeStats(bwSeeks).median, ComputeStats(bwDecs).median, bwTotals.size());
+        if (bwStaleDropped > 0) {
+            std::printf("BACKWARD_SCRUB:  med=%7.2f  p95=%7.2f  min=%7.2f  max=%7.2f  (seek=%.2f dec=%.2f stale_dropped=%d) [n=%zu]\n",
+                        sBw.median, sBw.p95, sBw.min, sBw.max,
+                        ComputeStats(bwSeeks).median, ComputeStats(bwDecs).median, bwStaleDropped, bwTotals.size());
+        } else {
+            std::printf("BACKWARD_SCRUB:  med=%7.2f  p95=%7.2f  min=%7.2f  max=%7.2f  (seek=%.2f dec=%.2f) [n=%zu]\n",
+                        sBw.median, sBw.p95, sBw.min, sBw.max,
+                        ComputeStats(bwSeeks).median, ComputeStats(bwDecs).median, bwTotals.size());
+        }
 
         // 5) Sequential Decode FPS (start at 10% into file)
         std::vector<double> seqFpsList, seqDemuxList, seqDecList;

@@ -162,7 +162,10 @@ static bool RunParityCase(const ParityCase& tc) {
     }
 
     int newOob = oobPlane[0] + oobPlane[1] + oobPlane[2] + oobPlane[3];
-    bool ok = (pxDiffNoAvx2 == 0 && newOob == 0);
+    const bool strictC = (tc.dstFmt == AV_PIX_FMT_NV12 || tc.dstFmt == AV_PIX_FMT_NV21 ||
+                          tc.dstFmt == AV_PIX_FMT_YUV420P || tc.dstFmt == AV_PIX_FMT_GRAY8 ||
+                          (tc.flags & SWS_BITEXACT) != 0);
+    bool ok = (pxDiffNoAvx2 == 0 && (!strictC || pxDiffC == 0) && newOob == 0);
     printf("%s %-42s vsNoAvx2=%-4d vsC=%-4d newOOB=%d(p0=%d,p1=%d)\n",
            ok ? "PASS" : "FAIL", tc.name, pxDiffNoAvx2, pxDiffC, newOob, oobPlane[0], oobPlane[1]);
     fflush(stdout);
@@ -228,6 +231,13 @@ int main(int argc, char** argv) {
             {"nv21_68x32->34x16_oob",               AV_PIX_FMT_YUV420P10LE, 68, 32, AV_PIX_FMT_NV21, 34, 16, SWS_BICUBIC,  SWS_CS_ITU709, 0, false},
             {"nv12_94x48->46x24_lanczos",           AV_PIX_FMT_YUV420P10LE, 94, 48, AV_PIX_FMT_NV12, 46, 24, SWS_LANCZOS,  SWS_CS_ITU709, 0, false},
             {"nv12_128x64->50x22_bilin",            AV_PIX_FMT_YUV420P10LE,128, 64, AV_PIX_FMT_NV12, 50, 22, SWS_BILINEAR, SWS_CS_ITU709, 0, false},
+            {"nv12_2to1_10bit_76x40->38x20_half",   AV_PIX_FMT_YUV420P10LE, 76, 40, AV_PIX_FMT_NV12, 38, 20, SWS_BILINEAR, SWS_CS_ITU709, 0, false},
+            {"nv12_2to1_10bit_76x40->38x20_fullr",  AV_PIX_FMT_YUV420P10LE, 76, 40, AV_PIX_FMT_NV12, 38, 20, SWS_BILINEAR, SWS_CS_ITU709, 1, false},
+            {"nv12_2to1_10bit_100x48->50x24_bitex", AV_PIX_FMT_YUV420P10LE,100, 48, AV_PIX_FMT_NV12, 50, 24, SWS_BILINEAR|SWS_BITEXACT, SWS_CS_ITU709, 0, false},
+            {"nv12_4k_to_1080p_full_parity",        AV_PIX_FMT_YUV420P10LE,3840,2160,AV_PIX_FMT_NV12,1920,1080,SWS_BILINEAR, SWS_CS_ITU709, 0, false},
+            {"yuv420p_10bit_76x40->38x20_bitex",    AV_PIX_FMT_YUV420P10LE, 76, 40, AV_PIX_FMT_YUV420P,38,20,SWS_BILINEAR|SWS_BITEXACT, SWS_CS_ITU709, 0, false},
+            {"yuv420p_12bit_128x64->64x32_bicub",   AV_PIX_FMT_YUV420P12LE,128, 64, AV_PIX_FMT_NV12, 64, 32, SWS_BICUBIC,  SWS_CS_BT2020, 0, false},
+            {"gray8_10bit_74x36->37x18_odd_dstw",   AV_PIX_FMT_YUV420P10LE, 74, 36, AV_PIX_FMT_GRAY8,37, 18, SWS_BILINEAR|SWS_BITEXACT, SWS_CS_ITU709, 0, false},
 
             // 2. Full-chroma packed 32-bit RGB: _full_1 (same height), _full_2 (upscale), _full_X (downscale/bicubic/lanczos)
             {"full1_420p10_bgra_67x32",             AV_PIX_FMT_YUV420P10LE, 68, 32, AV_PIX_FMT_BGRA, 67, 32, SWS_BILINEAR|SWS_FULL_CHR_H_INT, SWS_CS_ITU709, 0, false},

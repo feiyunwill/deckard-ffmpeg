@@ -244,9 +244,17 @@ if errorlevel 1 exit /b 1
     $prevStamp = if (Test-Path $stampPath) { (Get-Content -LiteralPath $stampPath -Raw).Trim() } else { "" }
     if ((Test-Path $ffObj) -and ($prevStamp -ne $cfgHash)) { Remove-Item -LiteralPath $ffObj -Recurse -Force }
 
+    $pgdSig = ""
+    if ($PgoMode -eq "PgoUse" -and (Test-Path $PgoDir)) {
+        $pgdSig = (Get-ChildItem -LiteralPath $PgoDir -Filter "*.pgd" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+            "$($_.Name):$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($_.FullName))).Replace('-',''))"
+        }) -join ";"
+    }
+    $pgoKey = "$PgoMode|agg=$(-not $NoPgoAggressive)|ld=$extraLdFlags|pgd=$pgdSig"
+    $pgoKeyHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($pgoKey))).Replace("-", "")
     $pgoModePath = Join-Path $ffObj ".pgo_mode"
     $prevPgoMode = if (Test-Path $pgoModePath) { (Get-Content -LiteralPath $pgoModePath -Raw).Trim() } else { "" }
-    $relinkSh = if ((Test-Path $ffObj) -and ($prevPgoMode -ne $PgoMode)) {
+    $relinkSh = if ((Test-Path $ffObj) -and ($prevPgoMode -ne $pgoKeyHash)) {
         "rm -f lib*/*.dll lib*/*.lib lib*/*.def lib*/*.exp ffmpeg*.exe ffprobe*.exe"
     } else { ":" }
 
@@ -275,7 +283,7 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
 
     cmd /c "`"$vcvars`" >nul && set `"CL=$clPathMap`" && `"$gitBash`" -lc `"$uSh`""
     if ($LASTEXITCODE -ne 0) { throw "deckard-ffmpeg build failed" }
-    Set-Content -LiteralPath $pgoModePath -Encoding ASCII -Value $PgoMode -NoNewline
+    Set-Content -LiteralPath $pgoModePath -Encoding ASCII -Value $pgoKeyHash -NoNewline
 
     Copy-Item (Join-Path $ffSrc "COPYING.LGPLv2.1") -Destination (Join-Path $OutDir "COPYING.LGPLv2.1") -Force
     Copy-Item (Join-Path $ffSrc "COPYING.LGPLv2.1") -Destination (Join-Path $OutDir "LICENSE.txt") -Force
