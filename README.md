@@ -48,7 +48,7 @@ Upstream FFmpeg is designed to cover every codec and container ever created, but
 
 ## Verified 3-Way Benchmarks (`deckard-9.1-p2.4` vs Stock FFmpeg 8.1 & 9.1 — Zero Regressions)
 
-Measured via interleaved 5-run uncontended benchmarks (`bench_ffmpeg` with display-ready D3D11VA target-frame GPU sync & pre-flush ghost-frame guard, plus `bench_swscale`) on **Windows 11 x64** (Intel Core i7-7800X 6C/12T @ 3.5 GHz, NVIDIA GTX 1070 D3D11VA at locked P0 boost), comparing official LGPL **FFmpeg 8.1**, stock MSVC `-O2` **FFmpeg 9.1** (`0cad074`) + `dav1d 1.5.5` + `zlib 1.3.1`, and **`deckard-9.1-p2.4`** (MSVC LTCG + PGO-AGGRESSIVE).
+Measured via interleaved 5-run uncontended benchmarks (`bench_ffmpeg` with display-ready D3D11VA target-frame GPU sync & pre-flush ghost-frame guard, plus `bench_swscale`) on **Windows 10 x64** (Intel Core i7-7800X 6C/12T @ 3.5 GHz, NVIDIA GTX 1070 D3D11VA at locked P0 boost), comparing official LGPL **FFmpeg 8.1**, stock MSVC `-O2` **FFmpeg 9.1** (`0cad074`) + `dav1d 1.5.5` + `zlib 1.3.1`, and **`deckard-9.1-p2.4`** (MSVC LTCG + PGO-AGGRESSIVE).
 
 ### Cinema Cold Open, Scrubbing, AV1 & 8K ProRes
 

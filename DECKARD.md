@@ -58,7 +58,7 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 
 ## Verified Phase 2.2 Benchmarks (3-Way Interleaved 5-Run Medians, Windows x64 — Zero Regressions)
 
-Hardware: **Intel Core i7-7800X (6C/12T @ 3.5 GHz), NVIDIA GTX 1070 (D3D11VA, locked P0 boost), Windows 11 x64**.  
+Hardware: **Intel Core i7-7800X (6C/12T @ 3.5 GHz), NVIDIA GTX 1070 (D3D11VA, locked P0 boost), Windows 10 x64**.  
 Baselines: **Official LGPL FFmpeg 8.1** (`avcodec-62`) and **Stock MSVC `-O2` FFmpeg `release/9.1` (`0cad0744d7`) + `dav1d 1.5.5` + `zlib 1.3.1`**.
 
 ### Cinema Playback, Cold Open, Scrubbing, AV1 & ProRes
