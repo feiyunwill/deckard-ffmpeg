@@ -146,10 +146,12 @@ if errorlevel 1 exit /b 1
         if (Test-Path $dav1dObj) { Remove-Item -LiteralPath $dav1dObj -Recurse -Force }
         $dav1dPrefixW = $dav1dPrefix -replace '\\', '/'
         $dav1dBat = Join-Path $jBld "build_dav1d.cmd"
+        $ninjaDir = Split-Path -Parent $vsNinja
         Set-Content -LiteralPath $dav1dBat -Encoding ASCII -Value @"
 @echo off
 call "$vcvars" >nul
 if errorlevel 1 exit /b 1
+set "PATH=$ninjaDir;%PATH%"
 set "CL=$clPathMap"
 meson setup "$dav1dObj" "$jBld\deps\dav1d" --prefix="$dav1dPrefixW" --buildtype=release -Ddefault_library=static -Db_vscrt=md -Db_lto=true -Dc_args="-Ob2 -Gy -Gw -Oi" -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false
 if errorlevel 1 exit /b 1
@@ -258,17 +260,19 @@ if errorlevel 1 exit /b 1
         "rm -f lib*/*.dll lib*/*.lib lib*/*.def lib*/*.exp ffmpeg*.exe ffprobe*.exe"
     } else { ":" }
 
+    $uMsvcHost = To-Unix $msvcHostBin
     $shPath = Join-Path $jBld "run_build.sh"
     $shText = @"
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="${uMsvcHost}:`$PATH"
 export PKG_CONFIG_PATH="$wPcDir"
 mkdir -p "$uObj"
 cd "$uObj"
 
 if [ ! -f config.h ]; then
   "$uSrc/configure" \
-    $cfgJoin
+    $cfgJoin || { tail -n 60 ffbuild/config.log 2>/dev/null || true; exit 1; }
   printf '%s\n' "$cfgHash" > .configure.sha256
 fi
 
