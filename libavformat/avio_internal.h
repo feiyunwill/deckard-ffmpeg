@@ -87,6 +87,7 @@ typedef struct FFIOContext {
     AVBufferPool *pkt_pool;
     size_t        pkt_pool_size;
     uint8_t       heap_allocated;
+    uint8_t       pkt_pool_armed;
 } FFIOContext;
 
 static av_always_inline FFIOContext *ffiocontext(AVIOContext *ctx)

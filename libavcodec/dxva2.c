@@ -802,9 +802,16 @@ int ff_dxva2_decode_uninit(AVCodecContext *avctx)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
-/* Adaptive E_PENDING wait using Win10 high-resolution timer (0.5 ms) instead of Sleep(2). */
-static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+/* Adaptive E_PENDING wait: yield immediately on first retries to avoid
+ * oversleeping when the hardware decoder is microseconds from completing,
+ * then step up to a Win10 high-resolution waitable timer (150 us -> 500 us)
+ * instead of Win32 Sleep(2) (~15.6 ms timer quantum). */
+static void dxva2_wait_pending(FFDXVASharedContext *sctx, int runs)
 {
+    if (runs <= 4) {
+        SwitchToThread();
+        return;
+    }
     if (sctx) {
         if (!sctx->wait_timer_init) {
             sctx->wait_timer_init = 1;
@@ -814,7 +821,7 @@ static void dxva2_wait_pending(FFDXVASharedContext *sctx)
         }
         if (sctx->wait_timer) {
             LARGE_INTEGER due;
-            due.QuadPart = -5000LL; /* 500 us */
+            due.QuadPart = (runs <= 8) ? -1500LL : -5000LL; /* 150 us -> 500 us */
             if (SetWaitableTimer(sctx->wait_timer, &due, 0, NULL, NULL, FALSE)) {
                 WaitForSingleObject(sctx->wait_timer, 5);
                 return;
@@ -824,7 +831,7 @@ static void dxva2_wait_pending(FFDXVASharedContext *sctx)
     av_usleep(1000);
 }
 #else
-static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+static void dxva2_wait_pending(FFDXVASharedContext *sctx, int runs)
 {
     av_usleep(2000);
 }
@@ -1037,10 +1044,10 @@ int ff_dxva2_common_end_frame(AVCodecContext *avctx, AVFrame *frame,
                                                  get_surface(avctx, frame),
                                                  NULL);
 #endif
-        if (hr != E_PENDING || ++runs > 200)
+        if (hr != E_PENDING || ++runs > 400)
             break;
         ff_dxva2_unlock(avctx);
-        dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx);
+        dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx, runs);
     } while(1);
 
     if (FAILED(hr)) {

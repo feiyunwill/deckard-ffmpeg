@@ -80,22 +80,28 @@ static int append_packet_chunked(AVIOContext *s, AVPacket *pkt, int size)
             int pooled = 0;
             if (ffio->heap_allocated && !pkt->buf && read_size == size &&
                 read_size >= (1 << 20) && read_size <= (32 << 20)) {
-                size_t needed = (size_t)read_size + AV_INPUT_BUFFER_PADDING_SIZE;
-                if (!ffio->pkt_pool || ffio->pkt_pool_size < needed) {
-                    size_t alloc_sz = needed + (needed >> 2);
-                    alloc_sz = (alloc_sz + ((1 << 20) - 1)) & ~((size_t)(1 << 20) - 1);
-                    av_buffer_pool_uninit(&ffio->pkt_pool);
-                    ffio->pkt_pool      = av_buffer_pool_init(alloc_sz, av_buffer_alloc);
-                    ffio->pkt_pool_size = ffio->pkt_pool ? alloc_sz : 0;
-                }
-                if (ffio->pkt_pool) {
-                    AVBufferRef *buf = av_buffer_pool_get(ffio->pkt_pool);
-                    if (buf) {
-                        pkt->buf  = buf;
-                        pkt->data = buf->data;
-                        pkt->size = read_size;
-                        memset(pkt->data + read_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-                        pooled = 1;
+                if (!ffio->pkt_pool_armed) {
+                    /* Defer pool creation until a 2nd large packet so 1-packet
+                     * open/find_stream_info probes pay zero pool setup cost. */
+                    ffio->pkt_pool_armed = 1;
+                } else {
+                    size_t needed = (size_t)read_size + AV_INPUT_BUFFER_PADDING_SIZE;
+                    if (!ffio->pkt_pool || ffio->pkt_pool_size < needed) {
+                        size_t alloc_sz = needed + (needed >> 2);
+                        alloc_sz = (alloc_sz + ((1 << 20) - 1)) & ~((size_t)(1 << 20) - 1);
+                        av_buffer_pool_uninit(&ffio->pkt_pool);
+                        ffio->pkt_pool      = av_buffer_pool_init(alloc_sz, av_buffer_alloc);
+                        ffio->pkt_pool_size = ffio->pkt_pool ? alloc_sz : 0;
+                    }
+                    if (ffio->pkt_pool) {
+                        AVBufferRef *buf = av_buffer_pool_get(ffio->pkt_pool);
+                        if (buf) {
+                            pkt->buf  = buf;
+                            pkt->data = buf->data;
+                            pkt->size = read_size;
+                            memset(pkt->data + read_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+                            pooled = 1;
+                        }
                     }
                 }
             }
