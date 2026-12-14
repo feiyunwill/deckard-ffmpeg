@@ -3,7 +3,7 @@
 **A performance-engineered, strictly LGPL-2.1+, drop-in ABI-compatible fork of upstream FFmpeg `release/9.1`** — built for [Deckard Player](https://deckardplayer.com/ffmpeg/) and published openly for the community.
 
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/
-- **Latest Release:** [`deckard-9.1-p2.1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.1) (15 atomic, upstreamable commits on top of `release/9.1` `0cad074`)
+- **Latest Release:** [`deckard-9.1-p2.2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.2) (18 atomic, upstreamable commits on top of `release/9.1` `0cad074`)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
 - **Standalone Benchmark & Parity Harness:** [`bench/`](bench/)
 - **Full Diff vs Upstream FFmpeg 9.1:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
@@ -28,9 +28,9 @@ Upstream FFmpeg is designed to cover every codec and container ever created, but
    - Runtime-dispatched AVX2 dual-block **10-bit** (`ff_prores_idct_put2_10_avx2`) and **12-bit** (`ff_prores_idct_put2_12_avx2`) IDCTs processing two 8x8 blocks simultaneously across YMM registers.
    - Fused AC Rice/Exp-Golomb lookup tables, register-cached bitstream state, and a runtime-dispatched **BMI2 dual-stream AC decoder** (`proresdec.c`).
    - 64-byte cache-line separated, two-phase batched slice-thread dispatch in `libavutil/slicethread.c`.
-4. **Up to 5x Faster 4K 10/12-bit `libswscale` + Upstream NV12 Bug Fix (`libswscale/x86`)**
-   - New runtime-dispatched AVX2 kernels for 10/12-bit `yuv2rgb` (full-chroma and half-chroma) and planar-to-`P010LE` conversion (`swscale/x86`).
-   - **Fixes an upstream FFmpeg 9.1 correctness & memory-safety bug** in `ff_yuv2nv{12,21}cX_avx2` (wrong interleaved UV dither ordering causing up to `158` UV pixel diffs even under `SWS_BITEXACT`, plus up to `14`-byte row overruns on non-mod-8 chroma widths) and upgrades it to a **16-wide full-YMM AVX2 kernel** that is faster than stock while completely bug-free.
+4. **Up to 5.4x Faster 4K 10/12-bit `libswscale` + Upstream NV12 Bug Fix (`libswscale/x86`)**
+   - New runtime-dispatched AVX2 kernels for 10/12-bit `yuv2rgb` (full-chroma and half-chroma), planar-to-`P010LE` conversion, gather-free 10/12-bit 4-tap/8-tap horizontal scaling (`ff_hscale{10,12}to15_{4,8}_avx2`), a verified contiguous 2:1 `[1,3,3,1]/8` streaming bilinear downscaler (`ff_hscale10to15_4_half_avx2`), and 16-wide full-YMM vertical luma scaling (`ff_yuv2planeX_8_avx2`).
+   - **Fixes an upstream FFmpeg 8.1/9.1 correctness & memory-safety bug** in `ff_yuv2nv{12,21}cX_avx2` (wrong interleaved UV dither ordering causing up to `158` UV pixel diffs even under `SWS_BITEXACT`, plus up to `14`-byte row overruns on non-mod-8 chroma widths) and upgrades it to a **16-wide full-YMM AVX2 kernel** (`1.72x` faster end-to-end on 4K 10-bit -> 1080p NV12 while completely bug-free).
 5. **Low-Latency Hardware Scrubbing (`libavutil` + `d3d11va`)**
    - Switches hardware frame pools (`av_buffer_pool`) to **FIFO rotation**, preventing LIFO GPU fence stalls when reusing freshly submitted D3D11VA textures.
    - Preserves `h264dec` context/tables/pools across `avcodec_flush_buffers` when geometry is unchanged and skips unused software MB/ER/refstruct setup under active hwaccel.
@@ -41,49 +41,50 @@ Upstream FFmpeg is designed to cover every codec and container ever created, but
 
 ---
 
-## Verified Benchmarks (`deckard-9.1-p2.1` vs Stock FFmpeg 9.1 — Zero Regressions)
+## Verified 3-Way Benchmarks (`deckard-9.1-p2.2` vs Stock FFmpeg 8.1 & 9.1 — Zero Regressions)
 
-Measured via paired interleaved 5-run uncontended benchmarks (`bench_ffmpeg` with display-ready D3D11VA target-frame GPU sync & `bench_swscale`) on **Windows 11 x64** (Intel Core i7-7800X 6C/12T @ 3.5 GHz, NVIDIA GTX 1070 D3D11VA), comparing stock MSVC `-O2` FFmpeg `release/9.1` (`0cad074`) + `dav1d 1.5.5` + `zlib 1.3.1` against `deckard-9.1-p2.1` (MSVC LTCG + PGO-AGGRESSIVE).
+Measured via interleaved 5-run uncontended benchmarks (`bench_ffmpeg` with display-ready D3D11VA target-frame GPU sync & pre-flush ghost-frame guard, plus `bench_swscale`) on **Windows 11 x64** (Intel Core i7-7800X 6C/12T @ 3.5 GHz, NVIDIA GTX 1070 D3D11VA at locked P0 boost), comparing official LGPL **FFmpeg 8.1**, stock MSVC `-O2` **FFmpeg 9.1** (`0cad074`) + `dav1d 1.5.5` + `zlib 1.3.1`, and **`deckard-9.1-p2.2`** (MSVC LTCG + PGO-AGGRESSIVE).
 
 ### Cinema Cold Open, Scrubbing, AV1 & 8K ProRes
 
-| Workload | Metric | Stock FFmpeg 9.1 | `deckard-ffmpeg` (`9.1-p2.1`) | Speedup |
-|---|---|---:|---:|---:|
-| 4K H.264 MP4 (199 MB, D3D11VA) | Cold Open (`OPEN+FSI`) | `103.27 ms` | **`2.88 ms`** | **`35.9x` faster** |
-| 4K H.264 MP4 (199 MB, D3D11VA) | Keyframe Seek / Exact Seek | `17.93` / `42.25 ms` | **`14.40`** / **`40.67 ms`** | **`-19.7%`** / **`-3.7%`** |
-| 10.3 GB 4K H.264 Long-GOP MKV (D3D11VA) | Cold Open / Keyframe Seek | `10.41` / `6.96 ms` | **`1.02`** / **`4.89 ms`** | **`10.2x`** / **`-29.7%`** |
-| 13.9 GB 1080p H.264 MKV (D3D11VA) | Cold Open / KF / Exact Seek | `17.19` / `3.58` / `10.66 ms` | **`2.46`** / **`2.62`** / **`10.36 ms`** | **`6.99x`** / **`-26.8%`** / **`-2.8%`** |
-| 26.4 GB 2K H.264 MP4 (181k index entries) | Cold Open / KF / Exact Seek | `53.72` / `4.18` / `17.60 ms` | **`18.71`** / **`2.94`** / **`15.98 ms`** | **`2.87x`** / **`-29.7%`** / **`-9.2%`** |
-| 60.8 GB 4K HEVC 10-bit HDR MKV (D3D11VA) | Cold Open / KF Seek | `7.02` / `14.07 ms` | **`4.93`** / **`13.41 ms`** | **`1.42x`** / **`-4.7%`** |
-| 15.5 GB 4K 10-bit AV1 HDR MKV (~6.8 s GOP, SW) | Exact Seek (med / p95) | `1270.5` / `2885.5 ms` | **`675.8`** / **`1295.8 ms`** | **`1.88x`** / **`2.23x`** |
-| 15.5 GB 4K 10-bit AV1 HDR MKV (~6.8 s GOP, SW) | Backward Scrub (med / p95) | `1021.1` / `3185.4 ms` | **`541.9`** / **`1487.3 ms`** | **`1.88x`** / **`2.14x`** |
-| 8K ProRes 4444 12-bit MOV (7680x4320) | Sequential / Exact Seek | `35.35 fps` / `28.02 ms` | **`54.01 fps`** / **`19.24 ms`** | **`+52.8%`** *(3.28x vs 8.1)* / **`1.46x`** |
-| 8K ProRes 422 HQ 10-bit MOV (7680x4320) | Sequential / Exact Seek | `60.95 fps` / `32.35 ms` | **`92.07 fps`** / **`20.91 ms`** | **`+51.1%`** / **`1.55x`** |
-| 4K ProRes 422 HQ 10-bit MOV (3840x2160) | Sequential / Exact Seek | `237.59 fps` / `7.84 ms` | **`324.39 fps`** / **`5.17 ms`** | **`+36.5%`** / **`1.52x`** |
-| 1080p ProRes 422 HQ 10-bit MOV (4.1 GB) | Sequential / Exact Seek | `1505.57 fps` / `3.78 ms` | **`1929.40 fps`** / **`2.42 ms`** | **`+28.2%`** / **`1.56x`** |
+| Workload | Metric | FFmpeg 8.1 | FFmpeg 9.1 | `deckard-9.1-p2.2` | Speedup (vs 9.1 / vs 8.1) |
+|---|---|---:|---:|---:|---:|
+| 4K H.264 MP4 (199 MB, D3D11VA) | Cold Open (`OPEN+FSI`) | `103.55 ms` | `105.78 ms` | **`3.16 ms`** | **`33.5x`** / **`32.8x`** |
+| 4K H.264 MP4 (199 MB, D3D11VA) | Keyframe / Exact Seek | `18.08` / `43.06 ms` | `17.02` / `42.62 ms` | **`14.30`** / **`39.19 ms`** | **`-16.0%`** / **`-20.9%`** KF |
+| 10.3 GB 4K H.264 Long-GOP MKV (D3D11VA) | Cold Open / Keyframe Seek | `9.07` / `7.69 ms` | `8.91` / `6.74 ms` | **`0.97`** / **`5.17 ms`** | **`9.19x`** / **`9.35x`** Open |
+| 13.9 GB 1080p H.264 MKV (D3D11VA) | Cold Open / KF / Exact | `33.42` / `5.28` / `15.56 ms` | `24.99` / `5.10` / `16.54 ms` | **`2.67`** / **`2.47`** / **`8.21 ms`** | **`9.36x`** / **`12.5x`** Open |
+| 26.4 GB 2K H.264 MP4 (181k index entries) | Cold Open / KF / Exact | `67.10` / `4.83` / `21.08 ms` | `51.09` / `4.39` / `18.96 ms` | **`18.86`** / **`2.99`** / **`15.63 ms`** | **`2.71x`** / **`3.56x`** Open |
+| 60.8 GB 4K HEVC 10-bit HDR MKV (D3D11VA) | Cold Open / KF / Back | `12.51` / `13.54` / `73.82* ms` | `8.95` / `12.97` / `73.71 ms` | **`4.88`** / **`12.92`** / **`73.65 ms`** | **`1.83x`** / **`2.56x`** Open |
+| 15.5 GB 4K 10-bit AV1 HDR MKV (~6.8 s GOP, SW) | Exact Seek / Back Scrub | `1247.9` / `1116.6 ms` | `2310.5` / `953.1 ms` | **`577.5`** / **`471.8 ms`** | **`4.00x`** / **`2.16x`** Exact |
+| 8K ProRes 4444 12-bit MOV (7680x4320) | Sequential / Exact Seek | `24.63 fps` / `50.05 ms` | `36.32 fps` / `25.26 ms` | **`60.03 fps`** / **`17.91 ms`** | **`+65.3%`** / **`+143.7%`** |
+| 8K ProRes 422 HQ 10-bit MOV (7680x4320) | Sequential / Exact Seek | `56.13 fps` / `33.58 ms` | `59.03 fps` / `33.44 ms` | **`105.32 fps`** / **`20.71 ms`** | **`+78.4%`** / **`+87.6%`** |
+| 4K ProRes 422 HQ 10-bit MOV (3840x2160) | Sequential / Exact Seek | `245.52 fps` / `7.26 ms` | `246.11 fps` / `7.65 ms` | **`376.74 fps`** / **`4.75 ms`** | **`+53.1%`** / **`+53.4%`** |
+| 1080p ProRes 422 HQ 10-bit MOV (4.1 GB) | Sequential / Exact Seek | `1315.97 fps` / `4.53 ms` | `1378.26 fps` / `3.77 ms` | **`1834.99 fps`** / **`2.65 ms`** | **`+33.1%`** / **`+39.4%`** |
 
-### 4K 10/12-bit `libswscale` (Single-Threaded, 9/9 Faster)
+*\*On 4K HEVC MKV backward scrubbing, upstream FFmpeg 8.1 lacked commit `2df6dab386` (draining `HEVCContext::output_fifo` on flush) and emitted 6 stale pre-flush frames from `+1.5..1.7 s` ahead in `0.25 ms`; `bench_ffmpeg` discards pre-flush ghost frames so all three builds are timed on the actual requested frame.*
 
-| Conversion Path | Stock FFmpeg 9.1 | `deckard-ffmpeg` (`9.1-p2.1`) | Speedup |
-|---|---:|---:|---:|
-| `1080p YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `53.88 ms` (`18.6 fps`) | **`10.81 ms`** (**`92.5 fps`**) | **`4.98x` faster** |
-| `4K YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `59.59 ms` (`16.8 fps`) | **`15.01 ms`** (**`66.6 fps`**) | **`3.97x` faster** |
-| `4K YUV420P10LE -> 1080p BGRA` (full-chroma bicubic) | `28.80 ms` (`34.7 fps`) | **`7.77 ms`** (**`128.6 fps`**) | **`3.70x` faster** |
-| `4K YUV420P10LE -> 1080p BGRA` (full-chroma Lanczos) | `37.17 ms` (`26.9 fps`) | **`10.20 ms`** (**`98.0 fps`**) | **`3.64x` faster** |
-| `4K YUV444P12LE -> 1080p BGRA` (full-chroma bicubic) | `41.86 ms` (`23.9 fps`) | **`13.66 ms`** (**`73.2 fps`**) | **`3.06x` faster** |
-| `4K YUV422P10LE -> 1080p P010LE` (bicubic) | `27.68 ms` (`36.1 fps`) | **`9.41 ms`** (**`106.2 fps`**) | **`2.94x` faster** |
-| `4K YUV420P10LE -> 4K P010LE` (unscaled) | `7.97 ms` (`125.4 fps`) | **`3.37 ms`** (**`297.0 fps`**) | **`2.37x` faster** |
-| `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic) | `16.73 ms` (`59.8 fps`) | **`8.53 ms`** (**`117.3 fps`**) | **`1.96x` faster** |
-| `4K YUV420P10LE -> 1080p NV12` (bilinear, 16-wide AVX2) | `5.45 ms` *(corrupt + OOB)* | **`5.02 ms`** (**`199.4 fps`, `0` diffs, `0` OOB**) | **`1.09x` + bug fixed** |
+### 4K 10/12-bit `libswscale` (Single-Threaded, 9/9 Faster vs Both 8.1 & 9.1)
+
+| Conversion Path | FFmpeg 8.1 | FFmpeg 9.1 | `deckard-9.1-p2.2` | Speedup (vs 9.1 / vs 8.1) |
+|---|---:|---:|---:|---:|
+| `1080p YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `54.25 ms` | `52.23 ms` | **`10.06 ms`** (**`99.4 fps`**) | **`5.19x`** / **`5.39x`** |
+| `4K YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `54.29 ms` | `54.36 ms` | **`13.33 ms`** (**`75.0 fps`**) | **`4.08x`** / **`4.07x`** |
+| `4K YUV420P10LE -> 1080p BGRA` (full-chroma bicubic) | `26.39 ms` | `26.27 ms` | **`6.81 ms`** (**`146.8 fps`**) | **`3.86x`** / **`3.87x`** |
+| `4K YUV444P12LE -> 1080p BGRA` (full-chroma bicubic) | `39.63 ms` | `39.09 ms` | **`11.21 ms`** (**`89.2 fps`**) | **`3.49x`** / **`3.54x`** |
+| `4K YUV420P10LE -> 1080p BGRA` (full-chroma Lanczos) | `32.44 ms` | `33.18 ms` | **`9.58 ms`** (**`104.4 fps`**) | **`3.46x`** / **`3.39x`** |
+| `4K YUV422P10LE -> 1080p P010LE` (bicubic) | `26.86 ms` | `26.59 ms` | **`7.85 ms`** (**`127.4 fps`**) | **`3.39x`** / **`3.42x`** |
+| `4K YUV420P10LE -> 4K P010LE` (unscaled) | `7.78 ms` | `7.83 ms` | **`3.26 ms`** (**`306.7 fps`**) | **`2.40x`** / **`2.39x`** |
+| `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic) | `15.52 ms` | `16.13 ms` | **`7.39 ms`** (**`135.3 fps`**) | **`2.18x`** / **`2.10x`** |
+| `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(corrupt + OOB)* | `5.05 ms` *(corrupt + OOB)* | **`2.93 ms`** (**`341.3 fps`, `0` diffs, `0` OOB**) | **`1.72x`** / **`1.72x`** + bug fixed |
 
 ### Binary Footprint, Bit-Exact Verification & Security Hygiene
 
-| Gate | Stock FFmpeg 9.1 | `deckard-ffmpeg` (`9.1-p2.1`) |
+| Gate | Stock FFmpeg 9.1 | `deckard-9.1-p2.2` |
 |---|---:|---:|
-| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B`) | **`10.61 MiB`** (`11,128,832 B`, **`-8.0%`**) |
-| Decoded Pixel Parity (`rawvideo` SHA-256: `-cpuflags all` & `-avx-avx2` across 10 clips) | Baseline | **`10/10` exact match** |
-| End-to-End 4K `ffmpeg` Scale SHA-256 (BGRA full/half, P010LE, NV12 vs non-AVX2 ref) | NV12 **FAIL** | **`4/4` exact match** |
-| `libswscale` 33-Case Parity + Canary Row-Overrun Stress (50 iterations) | `6/6` NV12/NV21 **FAIL** | **`1,650 / 1,650` PASS** (`0` diffs, `0` OOB) |
+| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B`) | **`10.58 MiB`** (`11,095,552 B`, **`-8.3%`**) |
+| Decoded Pixel Parity (3-way FNV-64 across 10 clips: FFmpeg 8.1 == 9.1 == Deckard) | Baseline | **`10/10` exact match** |
+| End-to-End 4K `ffmpeg` Scale SHA-256 (`-cpuflags 0` pure C vs full AVX2: NV12 bilin/bicub, BGRA, P010LE) | NV12 **FAIL** | **`4/4` exact match** |
+| `libswscale` 40-Case Parity + Canary Row-Overrun Suite (incl. full 4K -> 1080p NV12) | `6/6` NV12/NV21 **FAIL** | **`40 / 40` PASS** (`0` diffs, `0` OOB) |
 | Local Path & `.pdb` String Leaks / Deterministic PE (`/Brepro`) | `228` leaks / `False` | **`0` leaks** / **`True`** (`9/9` binaries) |
 
 ---
@@ -100,7 +101,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -PgoMode PgoUse -Jobs 6
 ```
 
-Every upstream FFmpeg release branch gets a matching `deckard/<version>` branch (`deckard/9.1`, `deckard/9.2`, `deckard/10.0`, ...) merged cleanly from `upstream/release/<version>`. See [`DECKARD.md`](DECKARD.md) for the complete 15-commit patch breakdown, LGPL-2.1+ relinking details, and third-party notices, and [`bench/README.md`](bench/README.md) to reproduce every number above.
+Every upstream FFmpeg release branch gets a matching `deckard/<version>` branch (`deckard/9.1`, `deckard/9.2`, `deckard/10.0`, ...) merged cleanly from `upstream/release/<version>`. See [`DECKARD.md`](DECKARD.md) for the complete 18-commit patch breakdown, LGPL-2.1+ relinking details, and third-party notices, and [`bench/README.md`](bench/README.md) to reproduce every number above.
 
 ---
 
