@@ -1787,18 +1787,56 @@ cglobal p010_interleave_uv, 6, 7, 6, dst, srcU, srcV, w16, shiftU, shiftV, x
     RET
 
 ;-----------------------------------------------------------------------------
-; AVX2 paired-tap vertical filter for half-chroma packed RGB (yuv2rgbx32_X)
-; Processes chroma pairs [pairStart, pairEnd) (count must be multiple of 8).
 ;-----------------------------------------------------------------------------
+; Fused pure-AVX2 half-chroma vertical filter + exact RGB32 output (16 px/iter)
+; Mirrors ff_yuv2rgb_c_init_tables() y_table32[] integer math bit-for-bit with
+; zero LUT memory lookups or intermediate stack buffers.
+;-----------------------------------------------------------------------------
+%macro PACK_RGB32_FROM_012 1 ; bgrx | rgbx | xbgr | xrgb (m0=R, m1=G, m2=B in 0..255)
+%ifidni %1, bgrx
+    vpslld  m1, m1, 8
+    vpslld  m0, m0, 16
+    vpor    m2, m2, m1
+    vpor    m0, m0, [pd_ff000000]
+    vpor    m0, m0, m2
+%elifidni %1, rgbx
+    vpslld  m1, m1, 8
+    vpslld  m2, m2, 16
+    vpor    m0, m0, m1
+    vpor    m2, m2, [pd_ff000000]
+    vpor    m0, m0, m2
+%elifidni %1, xbgr
+    vpslld  m2, m2, 8
+    vpslld  m1, m1, 16
+    vpslld  m0, m0, 24
+    vpor    m2, m2, [pd_255]
+    vpor    m0, m0, m1
+    vpor    m0, m0, m2
+%elifidni %1, xrgb
+    vpslld  m0, m0, 8
+    vpslld  m1, m1, 16
+    vpslld  m2, m2, 24
+    vpor    m0, m0, [pd_255]
+    vpor    m0, m0, m1
+    vpor    m0, m0, m2
+%endif
+%endmacro
+
+%macro YUV2PACKED32_HALF_X_FN 1 ; bgrx | rgbx | xbgr | xrgb
 INIT_YMM avx2
-cglobal yuv2rgb_vfilter_half, 12, 15, 8, lumFilter, lumSrc, lumFilterSize, chrFilter, chrUSrc, chrVSrc, chrFilterSize, yOut, uOut, vOut, x, pairEnd, j, tmp1, tmp2
-    mov     xd, xd                          ; zero-extend 32-bit pairStart from Win64 stack slot
-    cmp     xd, pairEndd
+cglobal yuv2%{1}32_half_X, 10, 14, 15, lumFilter, lumSrc, lumFilterSize, chrFilter, chrUSrc, chrVSrc, chrFilterSize, dest, pairs, params, x, j, tmp1, tmp2
+    xor     xq, xq
+    cmp     xd, pairsd
     jge     .ret
-    mova    m0, [pd_1shl18]
+    vpxor        m10, m10, m10              ; 0
+    vmovdqa      m11, [pd_255]              ; 255
+    vpbroadcastd m12, [paramsq + 4]         ; cy
+    vpbroadcastd m13, [paramsq + 8]         ; baseY
+    vmovdqa      m14, [pd_1shl18]           ; 1 << 18
+
 .outer:
-    mova    m2, m0                          ; Y[0..7]
-    mova    m3, m0                          ; Y[8..15]
+    vmovdqa m8, m14                         ; Y[0..7]
+    vmovdqa m9, m14                         ; Y[8..15]
     xor     jq, jq
     lea     tmp1d, [jq + 1]
     cmp     tmp1d, lumFilterSized
@@ -1807,51 +1845,44 @@ cglobal yuv2rgb_vfilter_half, 12, 15, 8, lumFilter, lumSrc, lumFilterSize, chrFi
     vpbroadcastd m4, [lumFilterq + jq*2]
     mov     tmp1q, [lumSrcq + jq*8]
     mov     tmp2q, [lumSrcq + jq*8 + 8]
-    movu    xm5, [tmp1q + xq*4]
-    movu    xm6, [tmp2q + xq*4]
-    punpckhwd xm7, xm5, xm6
-    punpcklwd xm5, xm5, xm6
-    vinserti128 m5, m5, xm7, 1
-    pmaddwd m5, m4
-    paddd   m2, m5
-
-    movu    xm5, [tmp1q + xq*4 + 16]
-    movu    xm6, [tmp2q + xq*4 + 16]
-    punpckhwd xm7, xm5, xm6
-    punpcklwd xm5, xm5, xm6
-    vinserti128 m5, m5, xm7, 1
-    pmaddwd m5, m4
-    paddd   m3, m5
+    vmovdqu m5, [tmp1q + xq*4]              ; a[0..7] | a[8..15]
+    vmovdqu m6, [tmp2q + xq*4]              ; b[0..7] | b[8..15]
+    vpunpcklwd m7, m5, m6                   ; a0,b0..a3,b3 | a8,b8..a11,b11
+    vpunpckhwd m5, m5, m6                   ; a4,b4..a7,b7 | a12,b12..a15,b15
+    vpmaddwd m7, m7, m4
+    vpaddd  m8, m8, m7
+    vpmaddwd m5, m5, m4
+    vpaddd  m9, m9, m5
 
     add     jq, 2
     lea     tmp1d, [jq + 1]
     cmp     tmp1d, lumFilterSized
     jl      .lum_pair
+    ; Restore contiguous order: m8 = Y[0..7], m9 = Y[8..15]
+    vperm2i128 m7, m8, m9, 0x20
+    vperm2i128 m9, m8, m9, 0x31
+    vmovdqa m8, m7
 .lum_odd:
     cmp     jd, lumFilterSized
-    jge     .lum_store
+    jge     .lum_done
     movsx   tmp1d, word [lumFilterq + jq*2]
-    movd    xm4, tmp1d
+    vmovd   xm4, tmp1d
     vpbroadcastd m4, xm4
     mov     tmp1q, [lumSrcq + jq*8]
-    movu    xm5, [tmp1q + xq*4]
+    vmovdqu xm5, [tmp1q + xq*4]
     vpmovsxwd m5, xm5
-    pmulld  m5, m5, m4
-    paddd   m2, m5
-    movu    xm6, [tmp1q + xq*4 + 16]
+    vpmulld m5, m5, m4
+    vpaddd  m8, m8, m5
+    vmovdqu xm6, [tmp1q + xq*4 + 16]
     vpmovsxwd m6, xm6
-    pmulld  m6, m6, m4
-    paddd   m3, m6
-.lum_store:
-    psrad   m2, 19
-    psrad   m3, 19
-    packssdw m2, m2, m3
-    vpermq  m2, m2, 0xD8
-    movu    [yOutq], m2
-    add     yOutq, 32
+    vpmulld m6, m6, m4
+    vpaddd  m9, m9, m6
+.lum_done:
+    vpsrad  m8, m8, 19                      ; Y[0..7]
+    vpsrad  m9, m9, 19                      ; Y[8..15]
 
-    mova    m2, m0                          ; U[0..7]
-    mova    m3, m0                          ; V[0..7]
+    vmovdqa m2, m14                         ; U[0..7]
+    vmovdqa m3, m14                         ; V[0..7]
     xor     jq, jq
     lea     tmp1d, [jq + 1]
     cmp     tmp1d, chrFilterSized
@@ -1860,23 +1891,23 @@ cglobal yuv2rgb_vfilter_half, 12, 15, 8, lumFilter, lumSrc, lumFilterSize, chrFi
     vpbroadcastd m4, [chrFilterq + jq*2]
     mov     tmp1q, [chrUSrcq + jq*8]
     mov     tmp2q, [chrUSrcq + jq*8 + 8]
-    movu    xm5, [tmp1q + xq*2]
-    movu    xm6, [tmp2q + xq*2]
-    punpckhwd xm7, xm5, xm6
-    punpcklwd xm5, xm5, xm6
+    vmovdqu xm5, [tmp1q + xq*2]
+    vmovdqu xm6, [tmp2q + xq*2]
+    vpunpckhwd xm7, xm5, xm6
+    vpunpcklwd xm5, xm5, xm6
     vinserti128 m5, m5, xm7, 1
-    pmaddwd m5, m4
-    paddd   m2, m5
+    vpmaddwd m5, m5, m4
+    vpaddd  m2, m2, m5
 
     mov     tmp1q, [chrVSrcq + jq*8]
     mov     tmp2q, [chrVSrcq + jq*8 + 8]
-    movu    xm5, [tmp1q + xq*2]
-    movu    xm6, [tmp2q + xq*2]
-    punpckhwd xm7, xm5, xm6
-    punpcklwd xm5, xm5, xm6
+    vmovdqu xm5, [tmp1q + xq*2]
+    vmovdqu xm6, [tmp2q + xq*2]
+    vpunpckhwd xm7, xm5, xm6
+    vpunpcklwd xm5, xm5, xm6
     vinserti128 m5, m5, xm7, 1
-    pmaddwd m5, m4
-    paddd   m3, m5
+    vpmaddwd m5, m5, m4
+    vpaddd  m3, m3, m5
 
     add     jq, 2
     lea     tmp1d, [jq + 1]
@@ -1884,37 +1915,123 @@ cglobal yuv2rgb_vfilter_half, 12, 15, 8, lumFilter, lumSrc, lumFilterSize, chrFi
     jl      .chr_pair
 .chr_odd:
     cmp     jd, chrFilterSized
-    jge     .chr_store
+    jge     .chr_done
     movsx   tmp1d, word [chrFilterq + jq*2]
-    movd    xm4, tmp1d
+    vmovd   xm4, tmp1d
     vpbroadcastd m4, xm4
     mov     tmp1q, [chrUSrcq + jq*8]
-    movu    xm5, [tmp1q + xq*2]
+    vmovdqu xm5, [tmp1q + xq*2]
     vpmovsxwd m5, xm5
-    pmulld  m5, m5, m4
-    paddd   m2, m5
+    vpmulld m5, m5, m4
+    vpaddd  m2, m2, m5
     mov     tmp1q, [chrVSrcq + jq*8]
-    movu    xm6, [tmp1q + xq*2]
+    vmovdqu xm6, [tmp1q + xq*2]
     vpmovsxwd m6, xm6
-    pmulld  m6, m6, m4
-    paddd   m3, m6
-.chr_store:
-    psrad   m2, 19
-    psrad   m3, 19
-    packssdw m2, m2, m2
-    packssdw m3, m3, m3
-    vpermq  m2, m2, 0xD8
-    vpermq  m3, m3, 0xD8
-    movu    [uOutq], xm2
-    movu    [vOutq], xm3
-    add     uOutq, 16
-    add     vOutq, 16
+    vpmulld m6, m6, m4
+    vpaddd  m3, m3, m6
+.chr_done:
+    vpsrad  m2, m2, 19
+    vpsrad  m3, m3, 19
+    vpmaxsd m2, m2, m10                     ; U_c = av_clip_uint8(U)
+    vpminsd m2, m2, m11
+    vpmaxsd m3, m3, m10                     ; V_c = av_clip_uint8(V)
+    vpminsd m3, m3, m11
+
+    ; Compute exact 8-pair chroma LUT index offsets: dR->m4, dG->m5, dB->m6
+    vpbroadcastd m0, [paramsq + 12]         ; crv
+    vpmulld m4, m3, m0
+    vpsrad  m4, m4, 16
+    vpbroadcastd m1, [paramsq + 16]         ; crv_off
+    vpaddd  m4, m4, m1
+
+    vpbroadcastd m0, [paramsq + 20]         ; cbu
+    vpmulld m6, m2, m0
+    vpsrad  m6, m6, 16
+    vpbroadcastd m1, [paramsq + 24]         ; cbu_off
+    vpaddd  m6, m6, m1
+
+    vpbroadcastd m0, [paramsq + 28]         ; cgu
+    vpmulld m5, m2, m0
+    vpsrad  m5, m5, 16
+    vpbroadcastd m0, [paramsq + 32]         ; cgv
+    vpmulld m3, m3, m0
+    vpsrad  m3, m3, 16
+    vpaddd  m5, m5, m3
+    vpbroadcastd m1, [paramsq + 36]         ; cg_off
+    vpaddd  m5, m5, m1
+
+    ; Pre-scale dR/dG/dB and Y[0..15] by cy once (algebraically identical to (Y+d)*cy+baseY)
+    vpmulld m4, m4, m12                     ; dR * cy
+    vpmulld m5, m5, m12                     ; dG * cy
+    vpmulld m6, m6, m12                     ; dB * cy
+    vpmulld m8, m8, m12
+    vpaddd  m8, m8, m13                     ; Y[0..7] * cy + baseY
+    vpmulld m9, m9, m12
+    vpaddd  m9, m9, m13                     ; Y[8..15] * cy + baseY
+
+    ; Pixels 0..7 (pairs 0..3 duplicated to 8 pixels)
+    vpermq     m0, m4, 0x50
+    vpunpckldq m0, m0, m0                   ; dR*cy [0,0,1,1,2,2,3,3]
+    vpermq     m1, m5, 0x50
+    vpunpckldq m1, m1, m1                   ; dG*cy [0,0,1,1,2,2,3,3]
+    vpermq     m2, m6, 0x50
+    vpunpckldq m2, m2, m2                   ; dB*cy [0,0,1,1,2,2,3,3]
+
+    vpaddd  m0, m0, m8
+    vpsrad  m0, m0, 16
+    vpmaxsd m0, m0, m10
+    vpminsd m0, m0, m11
+
+    vpaddd  m1, m1, m8
+    vpsrad  m1, m1, 16
+    vpmaxsd m1, m1, m10
+    vpminsd m1, m1, m11
+
+    vpaddd  m2, m2, m8
+    vpsrad  m2, m2, 16
+    vpmaxsd m2, m2, m10
+    vpminsd m2, m2, m11
+
+    PACK_RGB32_FROM_012 %1
+    vmovdqu [destq + xq*8], m0
+
+    ; Pixels 8..15 (pairs 4..7 duplicated to 8 pixels)
+    vpermq     m0, m4, 0xFA
+    vpunpckldq m0, m0, m0                   ; dR*cy [4,4,5,5,6,6,7,7]
+    vpermq     m1, m5, 0xFA
+    vpunpckldq m1, m1, m1                   ; dG*cy [4,4,5,5,6,6,7,7]
+    vpermq     m2, m6, 0xFA
+    vpunpckldq m2, m2, m2                   ; dB*cy [4,4,5,5,6,6,7,7]
+
+    vpaddd  m0, m0, m9
+    vpsrad  m0, m0, 16
+    vpmaxsd m0, m0, m10
+    vpminsd m0, m0, m11
+
+    vpaddd  m1, m1, m9
+    vpsrad  m1, m1, 16
+    vpmaxsd m1, m1, m10
+    vpminsd m1, m1, m11
+
+    vpaddd  m2, m2, m9
+    vpsrad  m2, m2, 16
+    vpmaxsd m2, m2, m10
+    vpminsd m2, m2, m11
+
+    PACK_RGB32_FROM_012 %1
+    vmovdqu [destq + xq*8 + 32], m0
 
     add     xq, 8
-    cmp     xd, pairEndd
+    cmp     xd, pairsd
     jl      .outer
 .ret:
     RET
+%endmacro
+
+YUV2PACKED32_HALF_X_FN bgrx
+YUV2PACKED32_HALF_X_FN rgbx
+YUV2PACKED32_HALF_X_FN xbgr
+YUV2PACKED32_HALF_X_FN xrgb
 %endif
 
 %endif ; ARCH_X86_64

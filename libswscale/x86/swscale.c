@@ -496,11 +496,17 @@ void ff_yuv2p010cX_le_avx2(enum AVPixelFormat dstFormat, const uint8_t *chrDithe
                            const int16_t *chrFilter, int chrFilterSize,
                            const int16_t **chrUSrc, const int16_t **chrVSrc,
                            uint8_t *dest, int chrDstW);
-void ff_yuv2rgb_vfilter_half_avx2(const int16_t *lumFilter, const int16_t **lumSrc,
-                                  int lumFilterSize, const int16_t *chrFilter,
-                                  const int16_t **chrUSrc, const int16_t **chrVSrc,
-                                  int chrFilterSize, int16_t *yOut, int16_t *uOut,
-                                  int16_t *vOut, int pairStart, int pairEnd);
+#define PACKED32_HALF_DECL(name) \
+void ff_yuv2##name##32_half_X_avx2(const int16_t *lumFilter, const int16_t **lumSrc, \
+                                   int lumFilterSize, const int16_t *chrFilter, \
+                                   const int16_t **chrUSrc, const int16_t **chrVSrc, \
+                                   int chrFilterSize, uint32_t *dest, \
+                                   int pairs, const int32_t *params)
+
+PACKED32_HALF_DECL(bgrx);
+PACKED32_HALF_DECL(rgbx);
+PACKED32_HALF_DECL(xbgr);
+PACKED32_HALF_DECL(xrgb);
 
 static void yuv2rgbx32_X_avx2(SwsInternal *c, const int16_t *lumFilter,
                               const int16_t **lumSrc, int lumFilterSize,
@@ -510,30 +516,38 @@ static void yuv2rgbx32_X_avx2(SwsInternal *c, const int16_t *lumFilter,
 {
     uint32_t *dest = (uint32_t *)_dest;
     const int pairs = (dstW + 1) >> 1;
-    const int pairs_avx = pairs & ~7;
-    LOCAL_ALIGNED_32(int16_t, y_buf, [128]);
-    LOCAL_ALIGNED_32(int16_t, u_buf, [64]);
-    LOCAL_ALIGNED_32(int16_t, v_buf, [64]);
+    const int pairs_avx = (dstW >> 1) & ~7;
     int i = 0;
 
-    while (i < pairs_avx) {
-        const int chunk = FFMIN(pairs_avx - i, 64);
-        ff_yuv2rgb_vfilter_half_avx2(lumFilter, lumSrc, lumFilterSize,
-                                     chrFilter, chrUSrc, chrVSrc, chrFilterSize,
-                                     y_buf, u_buf, v_buf, i, i + chunk);
-        for (int k = 0; k < chunk; k++) {
-            const int U = u_buf[k];
-            const int V = v_buf[k];
-            const uint32_t *r = (const uint32_t *)c->table_rV[V + YUVRGB_TABLE_HEADROOM];
-            const uint32_t *g = (const uint32_t *)(c->table_gU[U + YUVRGB_TABLE_HEADROOM] +
-                                                   c->table_gV[V + YUVRGB_TABLE_HEADROOM]);
-            const uint32_t *b = (const uint32_t *)c->table_bU[U + YUVRGB_TABLE_HEADROOM];
-            const int Y1 = y_buf[k * 2 + 0];
-            const int Y2 = y_buf[k * 2 + 1];
-            dest[(i + k) * 2 + 0] = r[Y1] + g[Y1] + b[Y1];
-            dest[(i + k) * 2 + 1] = r[Y2] + g[Y2] + b[Y2];
+    if (pairs_avx > 0 && c->yuv2rgb_half_params[0]) {
+        switch (c->opts.dst_format) {
+        case AV_PIX_FMT_BGRA:
+            ff_yuv2bgrx32_half_X_avx2(lumFilter, lumSrc, lumFilterSize,
+                                      chrFilter, chrUSrc, chrVSrc, chrFilterSize,
+                                      dest, pairs_avx, c->yuv2rgb_half_params);
+            i = pairs_avx;
+            break;
+        case AV_PIX_FMT_RGBA:
+            ff_yuv2rgbx32_half_X_avx2(lumFilter, lumSrc, lumFilterSize,
+                                      chrFilter, chrUSrc, chrVSrc, chrFilterSize,
+                                      dest, pairs_avx, c->yuv2rgb_half_params);
+            i = pairs_avx;
+            break;
+        case AV_PIX_FMT_ABGR:
+            ff_yuv2xbgr32_half_X_avx2(lumFilter, lumSrc, lumFilterSize,
+                                      chrFilter, chrUSrc, chrVSrc, chrFilterSize,
+                                      dest, pairs_avx, c->yuv2rgb_half_params);
+            i = pairs_avx;
+            break;
+        case AV_PIX_FMT_ARGB:
+            ff_yuv2xrgb32_half_X_avx2(lumFilter, lumSrc, lumFilterSize,
+                                      chrFilter, chrUSrc, chrVSrc, chrFilterSize,
+                                      dest, pairs_avx, c->yuv2rgb_half_params);
+            i = pairs_avx;
+            break;
+        default:
+            break;
         }
-        i += chunk;
     }
 
     for (; i < pairs; i++) {

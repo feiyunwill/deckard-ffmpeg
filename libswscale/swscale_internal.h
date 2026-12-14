@@ -703,6 +703,9 @@ struct SwsInternal {
     int is_legacy_init;
 
     FFFramePool frame_pool; /* for sws_scale_frame() data allocations */
+
+    /* Exact integer parameters mirroring y_table32 for AVX2 half-chroma packed RGB32 */
+    int32_t yuv2rgb_half_params[10];
 };
 //FIXME check init (where 0)
 

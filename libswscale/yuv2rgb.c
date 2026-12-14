@@ -895,6 +895,7 @@ av_cold int ff_yuv2rgb_c_init_tables(SwsInternal *c, const int inv_table[4],
     cgu = ((cgu * (1 << 16)) + 0x8000) / FFMAX(cy, 1);
     cgv = ((cgv * (1 << 16)) + 0x8000) / FFMAX(cy, 1);
 
+    memset(c->yuv2rgb_half_params, 0, sizeof(c->yuv2rgb_half_params));
     av_freep(&c->yuvTable);
 
 #define ALLOC_YUV_TABLE(x)          \
@@ -1062,6 +1063,26 @@ av_cold int ff_yuv2rgb_c_init_tables(SwsInternal *c, const int inv_table[4],
         fill_table(c->table_gU, 4, cgu, y_table32 + yoffs +   table_plane_size);
         fill_table(c->table_bU, 4, cbu, y_table32 + yoffs + 2*table_plane_size);
         fill_gv_table(c->table_gV, 4, cgv);
+        if (bpp == 32 && !isNotNe && !needAlpha) {
+            int64_t baseY = ((int64_t)(fullRange ? 384 : 326)) * cy - (384LL << 16) - oy + 0x8000LL;
+            if (cy >= -500000 && cy <= 500000 &&
+                crv >= -2000000 && crv <= 2000000 &&
+                cbu >= -2000000 && cbu <= 2000000 &&
+                cgu >= -2000000 && cgu <= 2000000 &&
+                cgv >= -2000000 && cgv <= 2000000 &&
+                baseY >= INT32_MIN / 4 && baseY <= INT32_MAX / 4) {
+                c->yuv2rgb_half_params[0] = 1;
+                c->yuv2rgb_half_params[1] = (int32_t)cy;
+                c->yuv2rgb_half_params[2] = (int32_t)baseY;
+                c->yuv2rgb_half_params[3] = (int32_t)crv;
+                c->yuv2rgb_half_params[4] = -(int32_t)(crv >> 9);
+                c->yuv2rgb_half_params[5] = (int32_t)cbu;
+                c->yuv2rgb_half_params[6] = -(int32_t)(cbu >> 9);
+                c->yuv2rgb_half_params[7] = (int32_t)cgu;
+                c->yuv2rgb_half_params[8] = (int32_t)cgv;
+                c->yuv2rgb_half_params[9] = -(int32_t)(cgu >> 9) - (int32_t)(cgv >> 9);
+            }
+        }
         break;
     default:
         if(!isPlanar(c->opts.dst_format) || bpp <= 24)
