@@ -123,3 +123,7 @@ git fetch upstream
 git checkout deckard/9.1
 git merge upstream/release/9.1
 ```
+
+---
+
+*FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project. `deckard-ffmpeg` is an independent, unofficial open-source fork and is not affiliated with or endorsed by the FFmpeg project.*
