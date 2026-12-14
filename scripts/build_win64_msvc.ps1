@@ -130,10 +130,10 @@ if errorlevel 1 exit /b 1
     if (Test-Path $dav1dPatchDir) {
         $dav1dSrcTree = Join-Path $jBld "deps\dav1d"
         foreach ($pf in (Get-ChildItem -LiteralPath $dav1dPatchDir -Filter "*.patch" | Sort-Object Name)) {
-            & git -C $dav1dSrcTree apply --reverse --check $pf.FullName 2>$null
+            cmd /c "git -C `"$dav1dSrcTree`" apply --reverse --check `"$($pf.FullName)`" >nul 2>nul"
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "Applying dav1d patch $($pf.Name)..."
-                & git -C $dav1dSrcTree apply $pf.FullName
+                cmd /c "git -C `"$dav1dSrcTree`" apply `"$($pf.FullName)`""
                 if ($LASTEXITCODE -ne 0) { throw "Failed to apply dav1d patch $($pf.Name)" }
             }
         }
@@ -323,7 +323,9 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
         $ok = ($usersHits -eq 0) -and ($pdbHits -eq 0) -and ($hdr -match 'Dynamic base') -and
               ($hdr -match 'High Entropy Virtual Addresses') -and ($hdr -match 'NX compatible') -and
               ($hdr -match '\brepro\b') -and ($PgoMode -eq "PgoGen" -or $deps -notmatch '(?i)pgort')
-        if (-not $ok) { [void]$errors.Add($bin.Name) }
+        if (-not $ok) {
+            [void]$errors.Add("$($bin.Name)(users=$usersHits,pdb=$pdbHits,dyn=$($hdr -match 'Dynamic base'),repro=$($hdr -match '\brepro\b'))")
+        }
     }
     if ($errors.Count -gt 0) { throw ("PE verification failed for: " + ($errors -join ", ")) }
 
@@ -331,11 +333,14 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
     if ($configMak -match '(?i)(^|\s)[-/]arch:AVX2') { throw "Forbidden global /arch:AVX2 detected." }
 
     $prevPath = $env:PATH
+    $prevEap = $ErrorActionPreference
     if ($PgoMode -eq "PgoGen") { $env:PATH = "$msvcHostBin;$prevPath" }
     try {
+        $ErrorActionPreference = "Continue"
         $verOut = & (Join-Path $binDir "ffprobe.exe") -version 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or $verOut -match '--enable-gpl') { throw "LGPL verification failed." }
     } finally {
+        $ErrorActionPreference = $prevEap
         $env:PATH = $prevPath
     }
     Write-Host "Build & verification passed (LGPL-2.1+, /Brepro, zero path leaks) at $binDir"
