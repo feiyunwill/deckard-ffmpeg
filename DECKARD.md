@@ -5,7 +5,7 @@ Performance-optimized, strictly **LGPL-2.1+** fork of [FFmpeg](https://ffmpeg.or
 - **Web & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/
 - **Upstream Base:** `release/9.1` (`0cad0744d7`)
 - **Active Branch:** `deckard/9.1`
-- **Latest Release Tag:** [`deckard-9.1-p2.3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.3) (previous: [`deckard-9.1-p2.2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.2), [`deckard-9.1-p2.1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.1), [`deckard-9.1-p2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2), [`deckard-9.1-p1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p1))
+- **Latest Release Tag:** [`deckard-9.1-p2.4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.4) (previous: [`deckard-9.1-p2.3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.3), [`deckard-9.1-p2.2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.2), [`deckard-9.1-p2.1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.1), [`deckard-9.1-p2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2), [`deckard-9.1-p1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p1))
 - **Clean Diff vs Upstream:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
 - **Standalone Benchmarks & Parity Suite:** [`bench/README.md`](bench/README.md)
 
@@ -16,7 +16,7 @@ Performance-optimized, strictly **LGPL-2.1+** fork of [FFmpeg](https://ffmpeg.or
 This repository contains the customized FFmpeg source code (`deckard-ffmpeg`, branch `deckard/9.1`) dynamically linked by Deckard Player, configured with `--disable-gpl` and distributed under the **GNU Lesser General Public License, Version 2.1 or later** ([`COPYING.LGPLv2.1`](COPYING.LGPLv2.1)).
 
 - **Upstream Base:** `release/9.1` (`0cad0744d7`)
-- **Release Tag:** `deckard-9.1-p2.3`
+- **Release Tag:** `deckard-9.1-p2.4`
 - **Statically Linked Third-Party Dependencies:**
   - `dav1d` (commit `12da134`, BSD-2-Clause): https://code.videolan.org/videolan/dav1d — built with optional BSD-2-Clause patch [`patches/dav1d/0001-packed-2d-scan-descriptors.patch`](patches/dav1d/0001-packed-2d-scan-descriptors.patch) (applied automatically by `scripts/build_win64_msvc.ps1`)
   - `zlib-ng` (`2.3.3`, zlib License): https://github.com/zlib-ng/zlib-ng
@@ -24,7 +24,7 @@ This repository contains the customized FFmpeg source code (`deckard-ffmpeg`, br
 
 ---
 
-## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p2.2`)
+## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p2.4`)
 
 All modifications are isolated as clean, atomic, upstreamable commits with zero public ABI breaks, zero GPL code, and runtime CPUID dispatch (zero global `/arch:AVX2`):
 
@@ -35,7 +35,7 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 4. **`303a126591` — `avcodec/h264dec,dxva2,hwcontext_d3d11va: cut seek flush churn and E_PENDING stalls`:** Preserves `h264dec` context/tables/pools across `avcodec_flush_buffers` when geometry is unchanged, skips unused software MB/ER/refstruct setup under active hwaccel, replaces coarse Win32 `av_usleep(2000)` (~15.6 ms quantum) on `DecoderBeginFrame` `E_PENDING` with a high-resolution waitable timer, and fixes a `device_hwctx->unlock` leak on staging texture failure.
 5. **`52bdfa8848` — `avutil/slicethread,avcodec/prores: guided batch dispatch, register AC decode, and AVX2 dual-block 10-bit IDCT`:** Separates hot atomics across 64-byte cache lines with two-phase batched dispatch in `libavutil/slicethread.c`, adds runtime-dispatched `ff_prores_idct_put2_10_avx2` processing two 8x8 10-bit blocks across 256-bit YMM registers, replaces per-block clear loops with `memset`, and caches AC bitstream state in local registers.
 
-### Phase 2 (`deckard-9.1-p2` -> `deckard-9.1-p2.2`)
+### Phase 2 (`deckard-9.1-p2` -> `deckard-9.1-p2.4`)
 6. **`f9b7490dfe` — `avutil/buffer,hwcontext: use FIFO rotation for hardware frame pools`:** Rotates hardware buffer pool allocations in FIFO order instead of LIFO, preventing GPU fence stalls from immediately recycling the most recently submitted D3D11VA surface.
 7. **`a952cb8454` — `avformat/mov: eliminate per-sample reallocs, trace calls, and double-buffering in index build`:** Pre-sizes `st->index_entries` and eliminates per-sample heap reallocations, redundant temporary copy buffers, and per-entry trace overhead when opening large MP4/MOV containers (181k+ samples).
 8. **`37f46e0693` — `avformat/avio,utils: reuse pooled buffers for large heap-backed packet reads`:** Adds a lightweight reusable buffer pool for large heap-backed packet allocations (such as multi-megabyte 8K ProRes frames), cutting `VirtualAlloc`/page-fault churn during high-bitrate sequential decode and scrubbing.
@@ -48,6 +48,7 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 15. **`c1a3df193e` — `bench: synchronize D3D11VA target frame to eliminate async GPU queue aliasing`:** Synchronizes the reached target `AV_PIX_FMT_D3D11` frame via a 16x16 staging readback (with `--no-gpu-sync` opt-out) so D3D11VA seek/scrub metrics reflect true display-ready hardware completion rather than async CPU submission queue depth.
 16. **`5b04f9dc1d` — `swscale/x86: add AVX2 10/12-bit hscale, 2:1 bilinear streaming fast path, and yuv2planeX_8`:** Adds gather-free AVX2 `ff_hscale{10,12}to15_{4,8}_avx2` for 10/12-bit horizontal scaling, a per-tap-verified contiguous 2:1 `[1,3,3,1]/8` streaming bilinear downscaler (`ff_hscale10to15_4_half_avx2`), and 16-wide full-YMM `ff_yuv2planeX_8_avx2` with exact byte-safe tails for semi-planar `NV12`/`NV21` and `SWS_BITEXACT` 8-bit luma output — dropping `4K_420p10 -> 1080p_NV12` to `2.93 ms` (`1.72x` faster than both FFmpeg 8.1 and 9.1) while boosting 10/12-bit bicubic RGB/P010LE paths by an additional `15-25%`.
 17. **`096819f2d8` — `bench,scripts: guard pre-flush stale frames, expand 40-case swscale parity, and harden PGO relink key`:** Rejects pre-flush ghost frames in `bench_ffmpeg.cpp` (reporting `stale_dropped=N`, catching upstream FFmpeg 8.1's un-flushed HEVC output FIFO bug fixed in `2df6dab386`), expands `bench_swscale.cpp` to 40 strict parity cases including full 4K -> 1080p NV12, and hashes PGO mode, `-NoPgoAggressive`, linker flags, and `.pgd` files in `scripts/build_win64_msvc.ps1`.
+18. **`9b8b05a89b` — `swscale/x86: fused pure-AVX2 half-chroma RGB32 kernel (16 px/iter)`:** Replaces the 2-pass stack-buffered vertical filter + scalar LUT loop in `yuv2rgbx32_X_avx2()` with a fused 16-pixel/iter pure-AVX2 kernel (`ff_yuv2{bgrx,rgbx,xbgr,xrgb}32_half_X_avx2`) using 256-bit vertical luma loads and exact algebraic integer arithmetic mirroring `y_table32[]` bit-for-bit (`0` diffs vs C and non-AVX2 across all 4 RGB32 formats) — dropping `4K_420p10 -> 1080p_BGRA` (half-chroma bicubic) to **`6.36 ms`** (`157.1 fps`, **`1.20x`** faster than official BtbN GCC 16.2.0 MMXEXT `7.61 ms` and **`2.43x`** faster than Stock MSVC `15.46 ms`), completing a 9/9 `libswscale` sweep over official BtbN GCC 16.2.0.
 
 ### Build & Profile-Guided Optimization (`scripts/build_win64_msvc.ps1`)
 - Per-DLL `/GENPROFILE:PGD=...` -> multi-workload training -> `/USEPROFILE:PGD=...,AGGRESSIVE`.
@@ -86,14 +87,14 @@ Baselines: **Official LGPL FFmpeg 8.1** (`avcodec-62`) and **Stock MSVC `-O2` FF
 | `4K YUV420P10LE -> 1080p BGRA` (full-chroma Lanczos, `_full_X`) | `32.44 ms` | `33.18 ms` | **`9.58 ms`** (`104.4 fps`) | **`3.46x`** / **`3.39x`** |
 | `4K YUV422P10LE -> 1080p P010LE` (bicubic) | `26.86 ms` | `26.59 ms` | **`7.85 ms`** (`127.4 fps`) | **`3.39x`** / **`3.42x`** |
 | `4K YUV420P10LE -> 4K P010LE` (unscaled) | `7.78 ms` | `7.83 ms` | **`3.26 ms`** (`306.7 fps`) | **`2.40x`** / **`2.39x`** |
-| `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic, `yuv2rgbx32_X`) | `15.52 ms` | `16.13 ms` | **`7.39 ms`** (`135.3 fps`) | **`2.18x`** / **`2.10x`** |
+| `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic, `yuv2rgbx32_half_X`) | `15.52 ms` | `15.46 ms` | **`6.36 ms`** (`157.1 fps`) | **`2.43x`** / **`2.44x`** (`1.20x` vs BtbN GCC `7.61 ms`) |
 | `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(corrupt + OOB)* | `5.05 ms` *(corrupt + OOB)* | **`2.93 ms`** (`341.3 fps`, `0` diffs, `0` OOB) | **`1.72x`** / **`1.72x`** + Fixed |
 
 ### Binary Footprint, Parity & PE Hardening
 
-- **Total 6-DLL Footprint (`avcodec`, `avformat`, `avutil`, `swscale`, `swresample`, `avfilter`):** **`10.61 MiB` (`11,130,368 B`)** PGO-AGGRESSIVE (`11.68 MiB` Release no-PGO) vs Stock MSVC FFmpeg 9.1 `11.54 MiB` (`12,102,144 B`) — **`-8.0%` (`-0.93 MiB`)**, even with 25+ new AVX2/BMI2 kernels and legacy Flash Video decoders included.
-- **Bit-Exact Parity & `checkasm`:** **`8,553 / 8,553`** upstream FFmpeg `checkasm` tests passing (`yuv2yuvX_8_4_0_512_accurate_avx2 = 329.7 cyc` [`18.02x` vs C / `1.70x` vs upstream AVX], `yuv2nv12cX_4_512 = 1,028.1 cyc` [`15.49x` vs C], `prores_idct_put_12_avx2 = 223.4 cyc` [`7.50x` vs C]), `10/10` 3-way/4-way decoded frame FNV-64 hashes matching across FFmpeg 8.1, BtbN GCC 9.1, Stock MSVC 9.1, and `deckard-ffmpeg`, `4/4` end-to-end 4K `ffmpeg` scale SHA-256 pipelines (`-cpuflags 0` pure C vs full AVX2), and `40/40` `libswscale` parity + canary overrun checks (vs `29/40` on official BtbN GCC 9.1 which has `290,059` UV pixel diffs on 4K -> 1080p NV12 and up to `151` OOB bytes).
-- **Security & Reproducibility:** `0` local path or `.pdb` leaks (vs `228` in stock MSVC builds), `/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/Brepro=True`, zero `pgort140.dll` runtime dependency across all 9 emitted binaries.
+- **Total 6-DLL Footprint (`avcodec`, `avformat`, `avutil`, `swscale`, `swresample`, `avfilter`):** **`10.62 MiB` (`11,133,952 B`)** PGO-AGGRESSIVE (`11.68 MiB` Release no-PGO) vs Stock MSVC FFmpeg 9.1 `11.54 MiB` (`12,102,144 B`) — **`-8.0%` (`-0.92 MiB`)**, even with 25+ new AVX2/BMI2 kernels and legacy Flash Video decoders included.
+- **Bit-Exact Parity & `checkasm`:** **`8,553 / 8,553`** upstream FFmpeg `checkasm` tests passing (`yuv2yuvX_8_4_0_512_accurate_avx2 = 329.7 cyc` [`18.02x` vs C / `1.70x` vs upstream AVX], `yuv2nv12cX_4_512 = 1,028.1 cyc` [`15.49x` vs C], `prores_idct_put_12_avx2 = 223.4 cyc` [`7.50x` vs C]), `10/10` 3-way/4-way decoded frame FNV-64 hashes matching across FFmpeg 8.1, BtbN GCC 9.1, Stock MSVC 9.1, and `deckard-ffmpeg`, `5/5` end-to-end 4K `ffmpeg` scale SHA-256 pipelines (`-cpuflags 0` pure C vs full AVX2, including half-chroma BGRA), and `40/40` `libswscale` parity + canary overrun checks (vs `29/40` on official BtbN GCC 9.1 which has `290,059` UV pixel diffs on 4K -> 1080p NV12 and up to `151` OOB bytes).
+- **Security & Reproducibility:** `0` local path or `.pdb` leaks (vs `228` in stock MSVC builds), `/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/Brepro=True`, zero `pgort140.dll` runtime dependency across all 10 emitted binaries.
 
 ---
 

@@ -14,7 +14,8 @@ Standalone Windows x64 C++ benchmark and correctness harnesses for verifying `de
   - 40-case parity matrix comparing active CPU SIMD against both pure C (`-cpuflags 0`) and non-AVX2 (`-avx-avx2`), including full 4K -> 1080p NV12 (`3,110,400` bytes), `SWS_BITEXACT`, and `SWS_FULL_CHR_H_INT`
   - Heap/row-overrun canary checks (`0xA5` sentinel padding past every destination row width)
   - 9 single-threaded 4K / 1080p throughput benchmarks (median ms and FPS)
-- **`run_public_bench.ps1`** — 1-command self-contained 60-second verifier requiring zero private media files (auto-downloads official BtbN FFmpeg 9.1 with `-DownloadBtbN`, runs `bench_swscale`, and synthesizes deterministic 4K/8K ProRes 422 HQ & 4444 MOV test clips).
+- **`run_public_bench.ps1`** — 1-command self-contained 60-second Windows verifier requiring zero private media files (auto-downloads official BtbN FFmpeg 9.1 with `-DownloadBtbN`, runs `bench_swscale`, and synthesizes deterministic 4K/8K ProRes 422 HQ & 4444 MOV test clips).
+- **`run_public_bench.sh`** — 1-command self-contained 60-second Linux/macOS POSIX verifier requiring zero private media files (runs `checkasm --bench`, synthetic 4K 10-bit NV12/BGRA full+half scaling, and 8K ProRes 4444 decode vs system `ffmpeg`).
 
 ## Building on Windows x64 (MSVC)
 
@@ -62,10 +63,10 @@ Compare two builds fairly by interleaving runs on an idle system and verifying t
 ### 2. `libswscale` Parity, Canary Overrun & 4K Throughput
 
 ```powershell
-# Full 33-case bit-exact + canary overrun check followed by 9 single-threaded 4K benchmarks
+# Full 40-case bit-exact + canary overrun check followed by 9 single-threaded 4K benchmarks
 .\bench_swscale.exe
 
-# Parity & canary check only (exit code 0 = all 33 cases pass with 0 pixel diffs and 0 OOB writes)
+# Parity & canary check only (exit code 0 = all 40 cases pass with 0 pixel diffs and 0 OOB writes)
 .\bench_swscale.exe --parity-only
 
 # Benchmarks only

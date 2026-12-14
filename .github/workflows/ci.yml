@@ -58,6 +58,7 @@ jobs:
               ("scale=64:32:flags=bilinear", "nv12"),
               ("scale=64:32:flags=bicubic", "nv12"),
               ("scale=64:32:flags=bicubic+full_chroma_int", "bgra"),
+              ("scale=64:32:flags=bicubic", "bgra"),
               ("scale=64:32:flags=bicubic", "p010le"),
           ]:
               c_out = subprocess.check_output(["./build/ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-i", raw, "-cpuflags", "0", "-vf", vf, "-pix_fmt", pix, "-f", "rawvideo", "-"])
@@ -65,6 +66,7 @@ jobs:
               assert c_out == s_out and len(c_out) > 0, f"MISMATCH on {vf}->{pix}"
               print("PASS", vf, pix, hashlib.sha256(s_out).hexdigest()[:16])
           '
+          bash -n bench/run_public_bench.sh
 
   macos-arm64:
     name: macOS Apple Silicon (ARM64 Clang + checkasm)
@@ -144,7 +146,7 @@ jobs:
           Copy-Item "C:\b\ff\ci-out\*" $stage -Recurse -Force
           Copy-Item "DECKARD.md", "README.md" $stage -Force
           New-Item -ItemType Directory -Force -Path "$stage\bench" | Out-Null
-          Copy-Item "bench\run_public_bench.ps1", "bench\README.md" "$stage\bench" -Force
+          Copy-Item "bench\run_public_bench.ps1", "bench\run_public_bench.sh", "bench\README.md" "$stage\bench" -Force
           $zipPath = "C:\b\ff\deckard-ffmpeg-$tag-win64-lgpl-shared.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
