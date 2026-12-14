@@ -1,12 +1,17 @@
 # Deckard FFmpeg (`deckard-ffmpeg`)
 
+[![CI — Cross-Platform Build, checkasm & Releases](https://github.com/timsoret/deckard-ffmpeg/actions/workflows/ci.yml/badge.svg?branch=deckard/9.1)](https://github.com/timsoret/deckard-ffmpeg/actions/workflows/ci.yml)
+
 **A performance-engineered, strictly LGPL-2.1+, drop-in ABI-compatible fork of upstream FFmpeg `release/9.1`** — built for [Deckard Player](https://deckardplayer.com/ffmpeg/) and published openly for the community.
 
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/
-- **Latest Release:** [`deckard-9.1-p2.2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.2) (18 atomic, upstreamable commits on top of `release/9.1` `0cad074`)
+- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p2.3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.3) (clean patch series on top of upstream `release/9.1` `0cad0744d7`)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
-- **Standalone Benchmark & Parity Harness:** [`bench/`](bench/)
+- **60-Second Self-Contained Repro Harness (zero private files):** [`bench/run_public_bench.ps1`](bench/run_public_bench.ps1) & [`bench/README.md`](bench/README.md)
+- **Standalone Upstreamable Bug-Fix Patch (`ff_yuv2nv{12,21}cX_avx2`):** [`patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch`](patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch)
 - **Full Diff vs Upstream FFmpeg 9.1:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
+
+> **Platform scope:** All demux (`mov`, `matroska`, `demux`, `avio`), `libdav1d` dynamic `skip_frame`, and `libavutil` (`slicethread`, FIFO `buffer`) optimizations are portable C and CI-verified on **Linux x86_64**, **macOS Apple Silicon (ARM64)**, and **Windows x64**. The AVX2/BMI2 SIMD kernels (`prores`, `swscale`) and `d3d11va` patches target x86_64/Win64 today, with dedicated Apple Silicon NEON `swscale` + VideoToolbox and D3D12VA/Vulkan Video optimizations planned for Phase 3.
 
 ---
 
@@ -77,15 +82,48 @@ Measured via interleaved 5-run uncontended benchmarks (`bench_ffmpeg` with displ
 | `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic) | `15.52 ms` | `16.13 ms` | **`7.39 ms`** (**`135.3 fps`**) | **`2.18x`** / **`2.10x`** |
 | `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(corrupt + OOB)* | `5.05 ms` *(corrupt + OOB)* | **`2.93 ms`** (**`341.3 fps`, `0` diffs, `0` OOB**) | **`1.72x`** / **`1.72x`** + bug fixed |
 
-### Binary Footprint, Bit-Exact Verification & Security Hygiene
+### Attribution: Patches vs Compiler/PGO (Head-to-Head vs Official BtbN GCC 16.2.0 FFmpeg 9.1)
 
-| Gate | Stock FFmpeg 9.1 | `deckard-9.1-p2.2` |
-|---|---:|---:|
-| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B`) | **`10.58 MiB`** (`11,095,552 B`, **`-8.3%`**) |
-| Decoded Pixel Parity (3-way FNV-64 across 10 clips: FFmpeg 8.1 == 9.1 == Deckard) | Baseline | **`10/10` exact match** |
-| End-to-End 4K `ffmpeg` Scale SHA-256 (`-cpuflags 0` pure C vs full AVX2: NV12 bilin/bicub, BGRA, P010LE) | NV12 **FAIL** | **`4/4` exact match** |
-| `libswscale` 40-Case Parity + Canary Row-Overrun Suite (incl. full 4K -> 1080p NV12) | `6/6` NV12/NV21 **FAIL** | **`40 / 40` PASS** (`0` diffs, `0` OOB) |
+To separate our C/AVX2/BMI2 code optimizations from MSVC LTO+PGO — and to benchmark directly against the official **BtbN GCC 16.2.0** FFmpeg 9.1 (`0cad0744d7`) Win64 LGPL build that most Windows users actually run — we measured all four builds interleaved on the same machine (`6/6` 4-way bit-exact pixel hashes):
+
+| Workload | Metric | BtbN GCC 16.2.0 (`9.1`) | Stock MSVC `-O2` (`9.1`) | Deckard Patches + LTO **(No PGO)** | Deckard Patches + LTO **+ PGO** |
+|---|---|---:|---:|---:|---:|
+| 4K H.264 MP4 (199 MB) | Cold Open (`OPEN+FSI`) | `88.59 ms` | `119.06 ms` | **`3.14 ms`** (`28.2x` vs BtbN) | **`3.80 ms`** (`23.3x`) |
+| 26.4 GB 2K MP4 (181k entries) | Cold Open (`OPEN+FSI`) | `60.28 ms` | `67.73 ms` | **`22.33 ms`** (`2.70x`) | **`20.63 ms`** (`2.92x`) |
+| 15.5 GB 4K AV1 HDR (~6.8 s GOP) | Exact Seek / Back Scrub | `1374.8` / `1233.5 ms` | `1442.8` / `1110.0 ms` | **`583.7`** / **`432.5 ms`** (`2.36x` / `2.85x`) | **`664.9`** / **`536.6 ms`** (`2.07x` / `2.30x`) |
+| 4K ProRes 422 HQ (CPU) | Sequential / KF Seek | `222.4 fps` / `7.15 ms` | `226.5 fps` / `4.67 ms` | **`313.7 fps`** (`+41.1%`) / **`3.17 ms`** | **`278.8 fps`** / **`3.19 ms`** |
+| 8K ProRes 422 HQ (CPU) | Sequential | `72.4 fps` | `59.9 fps` | **`91.0 fps`** (`+25.7%` vs BtbN) | **`97.2 fps`** (`+34.3%`) |
+| 8K ProRes 4444 12-bit (CPU) | Sequential | `32.2 fps` | `30.3 fps` | **`51.0 fps`** (`+58.4%` vs BtbN) | **`57.1 fps`** (`+77.2%`) |
+| `4K 10-bit -> 1080p BGRA` (bicub) | Single-threaded `swscale` | `28.63 ms` | `29.04 ms` | **`8.02 ms`** (`3.57x`) | **`7.72 ms`** (`3.71x`) |
+| `4K 10-bit -> 1080p P010LE` (bicub) | Single-threaded `swscale` | `27.68 ms` | `30.79 ms` | **`9.44 ms`** (`2.93x`) | **`8.63 ms`** (`3.21x`) |
+| `4K 10-bit -> 1080p NV12` (bilin) | Single-threaded `swscale` | `6.91 ms` *(290k UV diffs!)* | `6.27 ms` *(290k UV diffs!)* | **`3.67 ms`** (`1.88x`, `0` diffs) | **`3.46 ms`** (`2.00x`, `0` diffs) |
+
+*(Full transparency: on `4K 10-bit -> 1080p BGRA` **half-chroma** bicubic, BtbN GCC hits `7.82 ms` via GNU inline MMXEXT vs MSVC C `15.58 ms` and Deckard `8.71 ms` [`1.79x` over MSVC]; on all other 8/9 `libswscale` workloads and all ProRes/AV1/demux workloads, Deckard decisively beats BtbN GCC 16.2.0 even without PGO.)*
+
+### Official FFmpeg `checkasm`, Binary Footprint & Security Hygiene
+
+| Gate | Official BtbN / Stock 9.1 | `deckard-9.1-p2.3` |
+|---|---|---|
+| Upstream FFmpeg `checkasm` (all enabled DSP/swscale tests) | Baseline | **`8,553 / 8,553` PASS** (`1,768` in `sw_scale`) |
+| `checkasm --bench` (`yuv2yuvX_8_4_0_512_accurate`) | `559.7 cyc` (AVX, `10.62x` vs C) | **`329.7 cyc`** (AVX2, **`18.02x` vs C**, `1.70x` vs AVX) |
+| `checkasm --bench` (`yuv2nv12cX_4_512` / `prores_idct_put_12`) | Corrupt NV12 / `1880.0 cyc` C | **`1,028.1 cyc`** (`15.49x` vs C) / **`223.4 cyc`** (`7.50x` vs C) |
+| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B` MSVC) | **`10.61 MiB`** (`11,130,368 B`, **`-8.0%`** PGO; `11.68 MiB` no-PGO) |
+| Decoded Pixel Parity (3-way/4-way FNV-64 across all clips) | Baseline | **`10/10` exact match** (`8.1 == 9.1 == BtbN == Deckard`) |
+| End-to-End 4K `ffmpeg` Scale SHA-256 (`-cpuflags 0` pure C vs full AVX2) | NV12 **FAIL** | **`4/4` exact match** (`NV12` bilin/bicub, `BGRA`, `P010LE`) |
+| `libswscale` 40-Case Parity + Canary Row-Overrun Suite (incl. 4K -> 1080p NV12) | `29 / 40` (**`11` FAIL**, `290,059` UV diffs, `151` OOB) | **`40 / 40` PASS** (`0` diffs, `0` OOB) |
 | Local Path & `.pdb` String Leaks / Deterministic PE (`/Brepro`) | `228` leaks / `False` | **`0` leaks** / **`True`** (`9/9` binaries) |
+
+---
+
+## Verify on Your Own Machine in 60 Seconds (Zero Private Files)
+
+Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.3) (or build from source below) and run the self-contained verifier:
+
+```powershell
+# Auto-downloads official BtbN FFmpeg 9.1 (GCC), runs 40-case swscale parity/canary +
+# 9 4K 10/12-bit swscale benchmarks + deterministic synthetic 4K/8K ProRes 422 HQ & 4444 MOV benchmarks
+powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_public_bench.ps1 -DeckardBin .\bin -DownloadBtbN
+```
 
 ---
 
@@ -101,7 +139,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -PgoMode PgoUse -Jobs 6
 ```
 
-Every upstream FFmpeg release branch gets a matching `deckard/<version>` branch (`deckard/9.1`, `deckard/9.2`, `deckard/10.0`, ...) merged cleanly from `upstream/release/<version>`. See [`DECKARD.md`](DECKARD.md) for the complete 18-commit patch breakdown, LGPL-2.1+ relinking details, and third-party notices, and [`bench/README.md`](bench/README.md) to reproduce every number above.
+Every upstream FFmpeg release branch gets a matching `deckard/<version>` branch (`deckard/9.1`, `deckard/9.2`, `deckard/10.0`, ...) merged cleanly from `upstream/release/<version>`. See [`DECKARD.md`](DECKARD.md) for the complete patch breakdown, LGPL-2.1+ relinking details, and third-party notices, and [`bench/README.md`](bench/README.md) to reproduce every number above.
 
 ---
 
