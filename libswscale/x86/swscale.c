@@ -253,6 +253,29 @@ SCALE_FUNCS_SSE(sse4);
 
 SCALE_FUNC(4, 8, 15, avx2);
 SCALE_FUNC(X4, 8, 15, avx2);
+SCALE_FUNC(4, 10, 15, avx2);
+SCALE_FUNC(4, 12, 15, avx2);
+SCALE_FUNC(8, 10, 15, avx2);
+SCALE_FUNC(8, 12, 15, avx2);
+void ff_hscale10to15_4_half_avx2(SwsInternal *c, int16_t *data,
+                                 int dstW, const uint8_t *src,
+                                 const int16_t *filter,
+                                 const int32_t *filterPos, int filterSize);
+
+static int is_hscale10_4_half_filter(const int16_t *filter,
+                                     const int32_t *filterPos,
+                                     int dstW, int srcW)
+{
+    if (!filter || !filterPos || dstW < 18 || srcW < 2 * dstW)
+        return 0;
+    for (int x = 1; x < dstW - 1; x++) {
+        const int16_t *f = filter + (size_t)x * 4;
+        if (filterPos[x] != 2 * x - 1 ||
+            f[0] != 2048 || f[1] != 6144 || f[2] != 6144 || f[3] != 2048)
+            return 0;
+    }
+    return 1;
+}
 
 #define VSCALEX_FUNC(size, opt) \
 void ff_yuv2planeX_ ## size ## _ ## opt(const int16_t *filter, int filterSize, \
@@ -267,6 +290,9 @@ VSCALEX_FUNCS(sse2);
 VSCALEX_FUNCS(sse4);
 VSCALEX_FUNC(16, sse4);
 VSCALEX_FUNCS(avx);
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+VSCALEX_FUNC(8, avx2);
+#endif
 
 #define VSCALE_FUNC(size, opt) \
 void ff_yuv2plane1_ ## size ## _ ## opt(const int16_t *src, uint8_t *dst, int dstW, \
@@ -829,6 +855,39 @@ switch(c->dstBpc){ \
     }
 
     if (EXTERNAL_AVX2_FAST(cpu_flags)) {
+#if HAVE_AVX2_EXTERNAL
+        if (c->dstBpc <= 14) {
+            if (c->srcBpc == 10) {
+                if (c->hLumFilterSize == 4) {
+                    c->hyScale = is_hscale10_4_half_filter(c->hLumFilter, c->hLumFilterPos,
+                                                           c->opts.dst_w, c->opts.src_w)
+                                     ? ff_hscale10to15_4_half_avx2
+                                     : ff_hscale10to15_4_avx2;
+                } else if (c->hLumFilterSize == 8) {
+                    c->hyScale = ff_hscale10to15_8_avx2;
+                }
+                if (c->hChrFilterSize == 4) {
+                    c->hcScale = is_hscale10_4_half_filter(c->hChrFilter, c->hChrFilterPos,
+                                                           c->chrDstW, c->chrSrcW)
+                                     ? ff_hscale10to15_4_half_avx2
+                                     : ff_hscale10to15_4_avx2;
+                } else if (c->hChrFilterSize == 8) {
+                    c->hcScale = ff_hscale10to15_8_avx2;
+                }
+            } else if (c->srcBpc == 12) {
+                if (c->hLumFilterSize == 4)
+                    c->hyScale = ff_hscale12to15_4_avx2;
+                else if (c->hLumFilterSize == 8)
+                    c->hyScale = ff_hscale12to15_8_avx2;
+                if (c->hChrFilterSize == 4)
+                    c->hcScale = ff_hscale12to15_4_avx2;
+                else if (c->hChrFilterSize == 8)
+                    c->hcScale = ff_hscale12to15_8_avx2;
+            }
+        }
+        if (c->dstBpc == 8 && !c->use_mmx_vfilter)
+            c->yuv2planeX = ff_yuv2planeX_8_avx2;
+#endif
         if (ARCH_X86_64)
             switch (c->opts.src_format) {
             case_rgb(rgb24, RGB24, avx2);

@@ -319,6 +319,114 @@ yuv2planeX_fn  9,  7, 5
 yuv2planeX_fn 10,  7, 5
 %endif
 
+%if ARCH_X86_64
+%if HAVE_AVX2_EXTERNAL
+INIT_YMM avx2
+cglobal yuv2planeX_8, 7, 8, 10, filter, fltsize, src, dst, w, dither, offset
+    test            wd, wd
+    jle .end
+    vmovq          xm9, [ditherq]
+    test       offsetd, offsetd
+    jz .no_rot
+    vpunpcklqdq    xm9, xm9, xm9
+    vpsrldq        xm9, xm9, 3
+.no_rot:
+    vpmovzxbd      xm8, xm9              ; d0, d1, d2, d3
+    vpsrldq        xm9, xm9, 4
+    vpmovzxbd      xm9, xm9              ; d4, d5, d6, d7
+    vpslld         xm8, xm8, 12
+    vpslld         xm9, xm9, 12
+    vinserti128     m8, m8, xm8, 1       ; [d0..d3 | d0..d3] << 12
+    vinserti128     m9, m9, xm9, 1       ; [d4..d7 | d4..d7] << 12
+
+    xor             r5, r5
+    cmp             wd, 16
+    jl .tail8
+
+.pixelloop16:
+    vmovdqa         m2, m8
+    vmovdqa         m1, m9
+    movsxd          r7, fltsized
+.filterloop16:
+    mov             r6, [srcq + 8*r7 - 16]
+    vmovdqu         m3, [r6 + r5*2]
+    mov             r6, [srcq + 8*r7 - 8]
+    vmovdqu         m4, [r6 + r5*2]
+    vpbroadcastd    m0, [filterq + 2*r7 - 4]
+    vpunpcklwd      m5, m3, m4
+    vpunpckhwd      m3, m3, m4
+    vpmaddwd        m5, m5, m0
+    vpmaddwd        m3, m3, m0
+    vpaddd          m2, m2, m5
+    vpaddd          m1, m1, m3
+    sub             r7, 2
+    jg .filterloop16
+
+    vpsrad          m2, m2, 19
+    vpsrad          m1, m1, 19
+    vpackssdw       m2, m2, m1
+    vpackuswb       m2, m2, m2
+    vpermq          m2, m2, 0xD8
+    vmovdqu [dstq + r5], xm2
+    add             r5, 16
+    sub             wd, 16
+    cmp             wd, 16
+    jge .pixelloop16
+
+.tail8:
+    test            wd, wd
+    jle .end
+    vmovdqa        xm2, xm8
+    vmovdqa        xm1, xm9
+    movsxd          r7, fltsized
+.filterloop8:
+    mov             r6, [srcq + 8*r7 - 16]
+    vmovdqu        xm3, [r6 + r5*2]
+    mov             r6, [srcq + 8*r7 - 8]
+    vmovdqu        xm4, [r6 + r5*2]
+    vpbroadcastd   xm0, [filterq + 2*r7 - 4]
+    vpunpcklwd     xm5, xm3, xm4
+    vpunpckhwd     xm3, xm3, xm4
+    vpmaddwd       xm5, xm5, xm0
+    vpmaddwd       xm3, xm3, xm0
+    vpaddd         xm2, xm2, xm5
+    vpaddd         xm1, xm1, xm3
+    sub             r7, 2
+    jg .filterloop8
+
+    vpsrad         xm2, xm2, 19
+    vpsrad         xm1, xm1, 19
+    vpackssdw      xm2, xm2, xm1
+    vpackuswb      xm2, xm2, xm2
+    cmp             wd, 8
+    jl .tail_lt8
+    vmovq  [dstq + r5], xm2
+    add             r5, 8
+    sub             wd, 8
+    jg .tail8
+    jmp .end
+
+.tail_lt8:
+    test            wd, 4
+    jz .tail_lt4
+    vmovd  [dstq + r5], xm2
+    vpsrldq        xm2, xm2, 4
+    add             r5, 4
+.tail_lt4:
+    test            wd, 2
+    jz .tail_lt2
+    vpextrw [dstq + r5], xm2, 0
+    vpsrldq        xm2, xm2, 2
+    add             r5, 2
+.tail_lt2:
+    test            wd, 1
+    jz .end
+    vpextrb [dstq + r5], xm2, 0
+.end:
+    RET
+%endif
+%endif
+
 ; %1=outout-bpc, %2=alignment (u/a)
 %macro yuv2plane1_mainloop 2
 .loop_%2:
