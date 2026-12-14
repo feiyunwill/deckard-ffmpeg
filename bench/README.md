@@ -9,7 +9,7 @@ Standalone Windows x64 C++ benchmark and correctness harnesses for verifying `de
   - Backward scrubbing burst latency (`BACKWARD_SCRUB`)
   - Sequential decode throughput (`SEQ_DECODE_FPS`)
   - Deterministic 24-frame software-decoded FNV-64 pixel hash (`BITEXACT_HASH`) for bit-exact parity verification
-  - Optional D3D11VA hardware acceleration (`--hw auto|d3d11va|sw`) and I/O call tracing (`--trace-io`)
+  - Optional D3D11VA hardware acceleration (`--hw auto|d3d11va|sw`) with target-frame display-ready GPU completion synchronization (disable with `--no-gpu-sync` for raw async CPU-submit profiling) and I/O call tracing (`--trace-io`)
 - **`bench_swscale.cpp`** — Verifies and benchmarks `libswscale` 10-bit / 12-bit YUV-to-RGB, P010LE, and NV12/NV21 conversion paths:
   - 33-case parity matrix comparing active CPU SIMD against `-cpuflags -avx-avx2` (including `SWS_BITEXACT` and `SWS_FULL_CHR_H_INT`)
   - Heap/row-overrun canary checks (`0xA5` sentinel padding past every destination row width)
