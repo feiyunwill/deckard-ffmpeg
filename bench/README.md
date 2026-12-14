@@ -11,9 +11,10 @@ Standalone Windows x64 C++ benchmark and correctness harnesses for verifying `de
   - Deterministic 24-frame software-decoded FNV-64 pixel hash (`BITEXACT_HASH`) for bit-exact parity verification
   - Optional D3D11VA hardware acceleration (`--hw auto|d3d11va|sw`) with target-frame display-ready GPU completion synchronization (disable with `--no-gpu-sync` for raw async CPU-submit profiling) and I/O call tracing (`--trace-io`)
 - **`bench_swscale.cpp`** — Verifies and benchmarks `libswscale` 10-bit / 12-bit YUV-to-RGB, P010LE, and NV12/NV21 conversion paths:
-  - 33-case parity matrix comparing active CPU SIMD against `-cpuflags -avx-avx2` (including `SWS_BITEXACT` and `SWS_FULL_CHR_H_INT`)
+  - 40-case parity matrix comparing active CPU SIMD against both pure C (`-cpuflags 0`) and non-AVX2 (`-avx-avx2`), including full 4K -> 1080p NV12 (`3,110,400` bytes), `SWS_BITEXACT`, and `SWS_FULL_CHR_H_INT`
   - Heap/row-overrun canary checks (`0xA5` sentinel padding past every destination row width)
   - 9 single-threaded 4K / 1080p throughput benchmarks (median ms and FPS)
+- **`run_public_bench.ps1`** — 1-command self-contained 60-second verifier requiring zero private media files (auto-downloads official BtbN FFmpeg 9.1 with `-DownloadBtbN`, runs `bench_swscale`, and synthesizes deterministic 4K/8K ProRes 422 HQ & 4444 MOV test clips).
 
 ## Building on Windows x64 (MSVC)
 

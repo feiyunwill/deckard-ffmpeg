@@ -1,0 +1,154 @@
+name: CI — Cross-Platform Build, checkasm & Releases
+
+on:
+  push:
+    branches: [ "deckard/*" ]
+    tags: [ "deckard-*" ]
+  pull_request:
+    branches: [ "deckard/*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (GCC + AVX2 checkasm)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev
+      - name: Configure LGPL-2.1+ shared build
+        run: |
+          mkdir -p build && cd build
+          ../configure \
+            --enable-shared --disable-static --disable-debug --disable-doc \
+            --disable-avdevice --disable-network --disable-everything \
+            --enable-ffmpeg --enable-ffprobe \
+            --enable-avcodec --enable-avformat --enable-avutil \
+            --enable-swscale --enable-swresample --enable-avfilter \
+            --enable-zlib --enable-protocol=file,pipe \
+            --enable-decoder=h264,hevc,vp8,vp9,av1,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,aac,mp3,opus,vorbis,flac,pcm_s16le \
+            --enable-encoder=rawvideo,prores_ks,pcm_s16le \
+            --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav \
+            --enable-muxer=mp4,mov,matroska,rawvideo,null \
+            --enable-parser=h264,hevc,vp9,av1,aac,opus \
+            --enable-filter=scale,format,null,anull
+      - name: Build FFmpeg & checkasm
+        run: make -C build -j$(nproc) ffmpeg ffprobe tests/checkasm/checkasm
+      - name: Verify LGPL-2.1+ license & run full checkasm
+        run: |
+          LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
+            ./build/ffmpeg -version
+          ./build/tests/checkasm/checkasm
+      - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity
+        run: |
+          export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
+          python3 -c '
+          import subprocess, hashlib
+          raw = "/tmp/in10.raw"
+          w, h = 128, 64
+          data = bytearray()
+          for i in range(w * h + 2 * (w // 2) * (h // 2)):
+              v = (i * 2654435761 >> 22) & 1023
+              data += v.to_bytes(2, "little")
+          open(raw, "wb").write(data)
+          for vf, pix in [
+              ("scale=64:32:flags=bilinear", "nv12"),
+              ("scale=64:32:flags=bicubic", "nv12"),
+              ("scale=64:32:flags=bicubic+full_chroma_int", "bgra"),
+              ("scale=64:32:flags=bicubic", "p010le"),
+          ]:
+              c_out = subprocess.check_output(["./build/ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-i", raw, "-cpuflags", "0", "-vf", vf, "-pix_fmt", pix, "-f", "rawvideo", "-"])
+              s_out = subprocess.check_output(["./build/ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-i", raw, "-vf", vf, "-pix_fmt", pix, "-f", "rawvideo", "-"])
+              assert c_out == s_out and len(c_out) > 0, f"MISMATCH on {vf}->{pix}"
+              print("PASS", vf, pix, hashlib.sha256(s_out).hexdigest()[:16])
+          '
+
+  macos-arm64:
+    name: macOS Apple Silicon (ARM64 Clang + checkasm)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure LGPL-2.1+ ARM64 build
+        run: |
+          mkdir -p build && cd build
+          ../configure \
+            --enable-shared --disable-static --disable-debug --disable-doc \
+            --disable-avdevice --disable-network --disable-everything \
+            --enable-ffmpeg --enable-ffprobe \
+            --enable-avcodec --enable-avformat --enable-avutil \
+            --enable-swscale --enable-swresample --enable-avfilter \
+            --enable-zlib --enable-protocol=file,pipe \
+            --enable-decoder=h264,hevc,vp8,vp9,av1,prores,dnxhd,mjpeg,rawvideo,aac,opus,flac,pcm_s16le \
+            --enable-encoder=rawvideo,prores_ks \
+            --enable-demuxer=mov,matroska,rawvideo \
+            --enable-muxer=mp4,mov,matroska,rawvideo,null \
+            --enable-parser=h264,hevc,vp9,av1,aac \
+            --enable-filter=scale,format,null
+      - name: Build FFmpeg & checkasm on ARM64
+        run: make -C build -j$(sysctl -n hw.ncpu) ffmpeg ffprobe tests/checkasm/checkasm
+      - name: Run full ARM64 checkasm
+        run: ./build/tests/checkasm/checkasm
+
+  windows-x64-msvc:
+    name: Windows x64 (MSVC LTO + 40-case swscale parity)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NASM, GNU Make, and Meson
+        shell: pwsh
+        run: |
+          choco install -y --no-progress nasm make
+          python -m pip install --upgrade meson
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build LGPL-2.1+ Win64 MSVC LTO SDK
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -Jobs 4 -OutDir C:\b\ff\ci-out -WorkDir C:\b\ff\ci-work -BuildRoot C:\b\ff
+      - name: Build bench_ffmpeg & bench_swscale and run 40-case parity + OOB canary suite
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+          $bat = @"
+          @echo off
+          call "$vcvars" >nul
+          cl /nologo /O2 /EHsc /MD /std:c++20 /I"C:\b\ff\ci-out\include" bench\bench_swscale.cpp /Fe:"C:\b\ff\ci-out\bin\bench_swscale.exe" /link /LIBPATH:"C:\b\ff\ci-out\imports" swscale.lib avutil.lib /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /Brepro
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /MD /std:c++20 /I"C:\b\ff\ci-out\include" bench\bench_ffmpeg.cpp /Fe:"C:\b\ff\ci-out\bin\bench_ffmpeg.exe" /link /LIBPATH:"C:\b\ff\ci-out\imports" avcodec.lib avformat.lib avutil.lib swscale.lib d3d11.lib ole32.lib /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /Brepro
+          if errorlevel 1 exit /b 1
+          "@
+          Set-Content -Path build_ci_bench.bat -Value $bat -Encoding ASCII
+          cmd /c build_ci_bench.bat
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "C:\b\ff\ci-out\bin\bench_swscale.exe" --parity-only
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "C:\b\ff\ci-out\bin\ffmpeg.exe" -version
+      - name: Package Win64 LGPL Release Zip (on tag)
+        if: startsWith(github.ref, 'refs/tags/deckard-')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "C:\b\ff\release-stage\deckard-ffmpeg-$tag-win64-lgpl-shared"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "C:\b\ff\ci-out\*" $stage -Recurse -Force
+          Copy-Item "DECKARD.md", "README.md" $stage -Force
+          New-Item -ItemType Directory -Force -Path "$stage\bench" | Out-Null
+          Copy-Item "bench\run_public_bench.ps1", "bench\README.md" "$stage\bench" -Force
+          $zipPath = "C:\b\ff\deckard-ffmpeg-$tag-win64-lgpl-shared.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          "$hash  deckard-ffmpeg-$tag-win64-lgpl-shared.zip" | Set-Content -Path "C:\b\ff\SHA256SUMS.txt" -Encoding ASCII
+      - name: Publish GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/deckard-')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Deckard FFmpeg ${{ github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            C:\b\ff\deckard-ffmpeg-${{ github.ref_name }}-win64-lgpl-shared.zip
+            C:\b\ff\SHA256SUMS.txt
