@@ -118,10 +118,10 @@ Anyone can reproduce these exact numbers on the exact same legally public, SHA-2
 | `8K ProRes 4444 12-bit` MOV (real 8K HDR10 src) | Sequential / Exact Seek | `49.4 fps` / `21.68 ms` | `48.7 fps` / `22.60 ms` | **`73.3 fps`** / **`13.23 ms`** | **`+48.4%`** Seq / **`1.64x`** Seek |
 | `1080p60 VP9` WebM (*BBB* 10m34s, `sha=0f128af1`) | KF / Exact / Seq | `2.29` / `94.7 ms` / `976.6 fps` | `2.03` / `94.5 ms` / `987.0 fps` | **`1.99`** / **`95.4 ms`** / **`980.9 fps`** | Parity (`1.15x` KF, exact hash) |
 | `1080p60` & `4K60 HEVC 10-bit` MP4 (D3D11VA) | Sequential Decode | `764.1` / `230.5 fps` | `766.1` / `230.3 fps` | **`812.0`** / **`229.9 fps`** | GPU-bound parity (`+6.3%` 1080p) |
-| `8K60 HEVC 10-bit HDR10` MP4 (150M, CPU SW*) | Sequential Decode | `44.13 fps` *(GCC inline CABAC)* | `32.14 fps` | **`35.57 fps`** | **`+10.7%`** vs MSVC *(see note\*)* |
+| `8K60 HEVC 10-bit HDR10` MP4 (150M, CPU SW*) | Exact Seek / Sequential | `554.7 ms` / `36.1 fps` | `490.7 ms` / `33.6 fps` | **`489.7 ms`** / `35.6 fps` *(peak `39.9`)* | **`1.13x`** Seek / parity* |
 | `1080p DNxHR HQX 12-bit` MOV (`fate-suite`, `sha=8126766c`) | Exact Seek / Bit-Exact | `1.01 ms` (`0x012de430a5aad895`) | `0.58 ms` | **`0.58 ms`** (`0x012de430a5aad895`) | **`1.74x`** Seek / 3-way exact |
 
-*\*Transparency note on unpatched CPU-only 8K HEVC software decode (`jf_8k_hevc_hdr10_150m.mp4`): upstream FFmpeg's HEVC CABAC C code uses GCC GNU inline assembly (`HAVE_INLINE_ASM`), which MSVC disables — Deckard beats Stock MSVC by `+10.7%` (`35.57` vs `32.14 fps`), while BtbN GCC hits `44.13 fps`. On hardware D3D11VA HEVC, GPU NVDEC is identical (`230 fps`). And on high-entropy film-grain 8K ProRes masters (`5.8–6.9 Gbps`), Deckard's AC entropy + dual-block IDCT lead grows even further to **`2.27x–2.49x`** vs BtbN GCC 16.2.0 (`23.99` vs `10.57 fps` on 422 HQ, `17.72` vs `7.13 fps` on 4444 12-bit).*
+*\*Transparency note on unpatched CPU-only HEVC software decode (`-hwaccel none`): single-threaded 4K 10-bit HEVC (`-threads 1`) is within 1% of BtbN GCC 16.2.0 (`26.2` vs `26.4 fps`), multi-threaded 4K60 SW HEVC hits `142.0` vs `145.0 fps` (and `137.0` vs `134.5 fps` on the No-PGO Release ZIP), and 8K60 SW HEVC exact seek beats BtbN (`489.7` vs `554.7 ms`). On hardware D3D11VA HEVC, GPU NVDEC is identical (`230 fps`). On high-entropy film-grain 8K ProRes masters (`5.8–6.9 Gbps`), Deckard's AC entropy + dual-block IDCT lead grows even further to **`2.27x–2.49x`** vs BtbN GCC 16.2.0 (`23.99` vs `10.57 fps` on 422 HQ, `17.72` vs `7.13 fps` on 4444 12-bit).*
 
 **Real-Frame 4K HDR10 `ffmpeg` CLI `libswscale` E2E (30 real frames from `jf_4k_hevc_hdr10_40m.mp4` `-ss 10`, zero synthetic pixels):**
 - `4K10 -> 1080p NV12 (bilinear)`: BtbN `682.0 ms` (**`194,637` corrupted UV bytes vs pure C!**) -> Deckard **`440.9 ms`** (**`0` diffs, `1.55x` E2E**)
@@ -136,7 +136,7 @@ Anyone can reproduce these exact numbers on the exact same legally public, SHA-2
 | Upstream FFmpeg `checkasm` (all enabled DSP/swscale tests) | Baseline | **`8,553 / 8,553` PASS** (`1,768` in `sw_scale`) |
 | `checkasm --bench` (`yuv2yuvX_8_4_0_512_accurate`) | `559.7 cyc` (AVX, `10.62x` vs C) | **`329.7 cyc`** (AVX2, **`18.02x` vs C**, `1.70x` vs AVX) |
 | `checkasm --bench` (`yuv2nv12cX_4_512` / `prores_idct_put_12`) | Corrupt NV12 / `1880.0 cyc` C | **`1,028.1 cyc`** (`15.49x` vs C) / **`223.4 cyc`** (`7.50x` vs C) |
-| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B` MSVC) | **`10.62 MiB`** (`11,133,952 B`, **`-8.0%`** PGO; `11.68 MiB` no-PGO) |
+| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B` MSVC) | **`10.53 MiB`** (`11,039,232 B`, **`-8.8%`** PGO; `11.68 MiB` no-PGO) |
 | Decoded Pixel Parity (3-way/4-way FNV-64 across all clips) | Baseline | **`10/10` exact match** (`8.1 == 9.1 == BtbN == Deckard`) |
 | End-to-End 4K `ffmpeg` Scale SHA-256 (`-cpuflags 0` pure C vs full AVX2) | NV12 **FAIL** | **`5/5` exact match** (`NV12` bilin/bicub, `BGRA` full/half, `P010LE`) |
 | `libswscale` 40-Case Parity + Canary Row-Overrun Suite (incl. 4K -> 1080p NV12) | `29 / 40` (**`11` FAIL**, `290,059` UV diffs, `151` OOB) | **`40 / 40` PASS** (`0` diffs, `0` OOB) |
