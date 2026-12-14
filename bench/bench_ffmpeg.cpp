@@ -336,6 +336,8 @@ static bool OpenMedia(const std::string& pathUtf8, bool callFindStreamInfo, bool
 struct D3D11Holder {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11Texture2D> stagingTex;
+    DXGI_FORMAT stagingFmt = DXGI_FORMAT_UNKNOWN;
     AVBufferRef* hwDevRef = nullptr;
 
     bool Init() {
@@ -367,7 +369,42 @@ struct D3D11Holder {
         return true;
     }
 
+    // Synchronize the D3D11 video decode engine until the target frame's pixels are
+    // ready for presentation (16x16 staging readback), preventing async GPU queue
+    // aliasing and cross-section backlog bleed in D3D11VA benchmarks.
+    void SyncFrame(const AVFrame* fr) {
+        if (!fr || fr->format != AV_PIX_FMT_D3D11 || !fr->data[0] || !device || !ctx) return;
+        auto* tex = reinterpret_cast<ID3D11Texture2D*>(fr->data[0]);
+        const UINT sub = static_cast<UINT>(reinterpret_cast<intptr_t>(fr->data[1]));
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        if (!stagingTex || stagingFmt != td.Format) {
+            stagingTex.Reset();
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = 16;
+            sd.Height = 16;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = td.Format;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &stagingTex))) {
+                stagingFmt = td.Format;
+            }
+        }
+        if (stagingTex) {
+            const D3D11_BOX box = {0, 0, 0, 16, 16, 1};
+            ctx->CopySubresourceRegion(stagingTex.Get(), 0, 0, 0, 0, tex, sub, &box);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(ctx->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                ctx->Unmap(stagingTex.Get(), 0);
+            }
+        }
+    }
+
     ~D3D11Holder() {
+        stagingTex.Reset();
         av_buffer_unref(&hwDevRef);
     }
 };
@@ -522,6 +559,7 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                                 double targetSec,
                                 bool keyframeOnly,
                                 bool useRefineDiscard,
+                                D3D11Holder* gpuSync,
                                 AVPacket* pkt,
                                 AVFrame* frame) {
     SeekSample res{};
@@ -573,11 +611,13 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                     gotFirstPts = true;
                     res.firstPtsLeadSec = targetSec - pts;
                 }
-                av_frame_unref(frame);
                 if (keyframeOnly || pts + tol >= targetSec) {
+                    if (gpuSync) gpuSync->SyncFrame(frame);
+                    av_frame_unref(frame);
                     reached = true;
                     break;
                 }
+                av_frame_unref(frame);
             }
             res.decodeMs += ElapsedMs(d0, QpcNow());
             break;
@@ -616,11 +656,13 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                     gotFirstPts = true;
                     res.firstPtsLeadSec = targetSec - pts;
                 }
-                av_frame_unref(frame);
                 if (keyframeOnly || pts + tol >= targetSec) {
+                    if (gpuSync) gpuSync->SyncFrame(frame);
+                    av_frame_unref(frame);
                     reached = true;
                     break;
                 }
+                av_frame_unref(frame);
             }
             src = avcodec_send_packet(dec.ctx, pkt);
         }
@@ -637,11 +679,13 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                 gotFirstPts = true;
                 res.firstPtsLeadSec = targetSec - pts;
             }
-            av_frame_unref(frame);
             if (keyframeOnly || pts + tol >= targetSec) {
+                if (gpuSync) gpuSync->SyncFrame(frame);
+                av_frame_unref(frame);
                 reached = true;
                 break;
             }
+            av_frame_unref(frame);
         }
         if (keyframeOnly && !reached) {
             ++keyPktsSent;
@@ -649,6 +693,7 @@ static SeekSample RunSingleSeek(const OpenResult& mr,
                 avcodec_send_packet(dec.ctx, nullptr);
                 while (avcodec_receive_frame(dec.ctx, frame) >= 0) {
                     ++res.framesOut;
+                    if (gpuSync) gpuSync->SyncFrame(frame);
                     av_frame_unref(frame);
                     reached = true;
                     break;
@@ -674,7 +719,8 @@ static void PrintUsage() {
                 "  --dav1d-delay <N>  Override libdav1d max_frame_delay (0 = Deckard auto)\n"
                 "  --trace-io         Count exact I/O read/seek calls during open\n"
                 "  --hash-frames <N>  Hash N decoded SW frames for bit-exact check (default: 24)\n"
-                "  --no-refine-skip   Disable Deckard AVDISCARD_NONREF/DISPOSABLE skip\n");
+                "  --no-refine-skip   Disable Deckard AVDISCARD_NONREF/DISPOSABLE skip\n"
+                "  --no-gpu-sync      Skip D3D11VA target-frame GPU completion sync (raw async submit)\n");
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -687,6 +733,7 @@ int wmain(int argc, wchar_t** argv) {
     int hashFrames = 24;
     bool traceIo = false;
     bool useRefineSkip = true;
+    bool useGpuSync = true;
     HwMode hwMode = HwMode::Auto;
     std::vector<std::wstring> files;
 
@@ -699,6 +746,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--hash-frames" && i + 1 < argc) hashFrames = std::max(0, _wtoi(argv[++i]));
         else if (a == L"--trace-io") traceIo = true;
         else if (a == L"--no-refine-skip") useRefineSkip = false;
+        else if (a == L"--no-gpu-sync") useGpuSync = false;
         else if (a == L"--hw" && i + 1 < argc) {
             std::wstring m = argv[++i];
             if (m == L"d3d11va") hwMode = HwMode::D3D11VA;
@@ -808,13 +856,15 @@ int wmain(int argc, wchar_t** argv) {
         AVPacket* pkt = av_packet_alloc();
         AVFrame* frame = av_frame_alloc();
 
+        D3D11Holder* gpuSync = useGpuSync ? &d3d : nullptr;
+
         // 2) Keyframe Seek across 10 positions x runs
         const double kfFracs[] = {0.11, 0.73, 0.37, 0.91, 0.04, 0.55, 0.22, 0.84, 0.16, 0.63};
         std::vector<double> kfTotals, kfSeeks, kfFlushes, kfDecs;
         for (int r = 0; r < runs; ++r) {
             for (double f : kfFracs) {
                 double t = std::max(0.0, (sessOpen.durationSec - 1.0) * f);
-                SeekSample s = RunSingleSeek(sessOpen, dec, t, true, useRefineSkip, pkt, frame);
+                SeekSample s = RunSingleSeek(sessOpen, dec, t, true, useRefineSkip, gpuSync, pkt, frame);
                 if (s.ok) {
                     kfTotals.push_back(s.totalMs);
                     kfSeeks.push_back(s.seekMs);
@@ -838,7 +888,7 @@ int wmain(int argc, wchar_t** argv) {
         for (int r = 0; r < runs; ++r) {
             for (double f : exFracs) {
                 double t = std::max(0.0, (sessOpen.durationSec - 1.0) * f);
-                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, pkt, frame);
+                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, gpuSync, pkt, frame);
                 if (s.ok) {
                     exTotals.push_back(s.totalMs);
                     exSeeks.push_back(s.seekMs);
@@ -869,7 +919,7 @@ int wmain(int argc, wchar_t** argv) {
         for (int r = 0; r < std::min(runs, 3); ++r) {
             for (double off : bwOffsets) {
                 double t = std::clamp(baseT + off, 0.0, std::max(0.0, sessOpen.durationSec - 0.5));
-                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, pkt, frame);
+                SeekSample s = RunSingleSeek(sessOpen, dec, t, false, useRefineSkip, gpuSync, pkt, frame);
                 if (s.ok) {
                     bwTotals.push_back(s.totalMs);
                     bwSeeks.push_back(s.seekMs);
@@ -910,6 +960,7 @@ int wmain(int argc, wchar_t** argv) {
                     avcodec_send_packet(dec.ctx, nullptr);
                     while (decodedCount < seqFrames && avcodec_receive_frame(dec.ctx, frame) >= 0) {
                         ++decodedCount;
+                        if (gpuSync && decodedCount == seqFrames) gpuSync->SyncFrame(frame);
                         av_frame_unref(frame);
                     }
                     dcMs += ElapsedMs(c0, QpcNow());
@@ -924,12 +975,14 @@ int wmain(int argc, wchar_t** argv) {
                 if (src == AVERROR(EAGAIN)) {
                     while (decodedCount < seqFrames && avcodec_receive_frame(dec.ctx, frame) >= 0) {
                         ++decodedCount;
+                        if (gpuSync && decodedCount == seqFrames) gpuSync->SyncFrame(frame);
                         av_frame_unref(frame);
                     }
                     avcodec_send_packet(dec.ctx, pkt);
                 }
                 while (decodedCount < seqFrames && avcodec_receive_frame(dec.ctx, frame) >= 0) {
                     ++decodedCount;
+                    if (gpuSync && decodedCount == seqFrames) gpuSync->SyncFrame(frame);
                     av_frame_unref(frame);
                 }
                 dcMs += ElapsedMs(c0, QpcNow());
