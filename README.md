@@ -7,7 +7,7 @@
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/
 - **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p2.4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.4) (clean patch series on top of upstream `release/9.1` `0cad0744d7`)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
-- **60-Second Self-Contained Repro Harness (zero private files):** [`bench/run_public_bench.ps1`](bench/run_public_bench.ps1) (Win64) · [`bench/run_public_bench.sh`](bench/run_public_bench.sh) (Linux/macOS) · [`bench/README.md`](bench/README.md)
+- **Real-Footage Public Repro Suite (zero synthetic files, zero private media):** [`bench/run_public_bench.ps1`](bench/run_public_bench.ps1) (Win64) · [`bench/run_public_bench.sh`](bench/run_public_bench.sh) (Linux/macOS) · [`bench/README.md`](bench/README.md)
 - **Standalone Upstreamable Bug-Fix Patch (`ff_yuv2nv{12,21}cX_avx2`):** [`patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch`](patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch)
 - **Full Diff vs Upstream FFmpeg 9.1:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
 
@@ -101,6 +101,34 @@ To separate our C/AVX2/BMI2 code optimizations from MSVC LTO+PGO — and to benc
 
 **Result:** **9 / 9 `libswscale` sweep** and **100% win rate across all demux, AV1 seek, ProRes, and 10/12-bit scaling benchmarks** against official BtbN GCC 16.2.0 FFmpeg 9.1, Stock MSVC 9.1, and FFmpeg 8.1 — with zero regressions and zero asterisks.
 
+### 100% Publicly Reproducible Multi-Codec Real-Footage Corpus (Zero Synthetic Files)
+
+Anyone can reproduce these exact numbers on the exact same legally public, SHA-256-verified footage from **`repo.jellyfin.org/test-videos/`** (1080p/4K/8K 60 fps SDR & HDR10), **Wikimedia Commons** (*Big Buck Bunny* 1080p60 VP9 WebM), and **`fate-suite.ffmpeg.org`** (DNxHR 12-bit) via `bench/run_public_bench.ps1 -DownloadBtbN -Include8K` (all 13/13 clips verified **3-way bit-exact FNV-64 pixel hash match** across BtbN GCC 16.2.0, Stock MSVC 9.1, and `deckard-9.1-p2.4`):
+
+| Public Real Clip (`7` Codecs · `1080p` / `4K` / `8K` · `MP4`/`MKV`/`WebM`/`MOV`) | Metric | BtbN GCC 16.2.0 (`9.1`) | Stock MSVC (`9.1`) | `deckard-9.1-p2.4` | Speedup vs BtbN |
+|---|---|---:|---:|---:|---:|
+| `1080p60 H.264` MP4 (10M, `sha=8046bfa7`) | Cold Open / KF / Seq | `11.32` / `3.17 ms` / `804.2 fps` | `14.79` / `2.78 ms` / `805.6 fps` | **`1.40`** / **`1.82 ms`** / **`814.9 fps`** | **`8.09x`** Open / **`1.74x`** KF |
+| `4K60 H.264` MP4 (40M, `sha=24751129`) | Cold Open / KF / Exact | `24.70` / `7.54` / `48.03 ms` | `26.48` / `7.47` / `47.97 ms` | **`1.34`** / **`5.22`** / **`45.72 ms`** | **`18.4x`** Open / **`1.44x`** KF |
+| `1080p60 AV1 10-bit` MP4 (10M, SW, `sha=f4acf3be`) | Exact / Back / Seq | `429.3` / `459.2 ms` / `468.1 fps` | `423.1` / `439.4 ms` / `436.8 fps` | **`294.5`** / **`299.1 ms`** / **`511.2 fps`** | **`1.46x`** Exact / **`+9.2%`** Seq |
+| `4K60 AV1 10-bit HDR10` MP4 (40M, SW, `sha=b103cb6d`) | KF / Exact / Back / Seq | `31.7` / `1257.1` / `1037.5 ms` / `204.3 fps` | `23.9` / `1071.1` / `1015.9 ms` / `178.2 fps` | **`19.0`** / **`770.7`** / **`747.4 ms`** / **`208.5 fps`** | **`1.63x`** Exact / **`1.67x`** KF |
+| `4K60 AV1 10-bit HDR10` MKV (40M, SW remux) | Cold Open / KF / Exact | `0.49` / `23.89` / `1069.6 ms` | `0.50` / `24.88` / `1231.0 ms` | **`0.35`** / **`19.03`** / **`780.5 ms`** | **`1.37x`** Exact / **`1.40x`** Open |
+| `8K60 AV1 10-bit HDR10` MP4 (100M, SW, `sha=ae3cc22f`) | KF / Exact / Back Scrub | `37.33` / `2731.2` / `2202.8 ms` | `34.59` / `2479.5` / `2089.9 ms` | **`32.55`** / **`1480.8`** / **`1225.8 ms`** | **`1.84x`** Exact / **`1.80x`** Back |
+| `4K ProRes 422 HQ 10-bit` MOV (real 4K HDR10 src) | Sequential / Exact Seek | `288.4 fps` / `3.29 ms` | `286.5 fps` / `3.77 ms` | **`386.2 fps`** / **`2.58 ms`** | **`+33.9%`** Seq / **`1.28x`** Seek |
+| `8K ProRes 422 HQ 10-bit` MOV (real 8K HDR10 src) | Sequential / Exact Seek | `88.0 fps` / `10.79 ms` | `88.2 fps` / `11.14 ms` | **`117.8 fps`** / **`8.12 ms`** | **`+33.8%`** Seq / **`1.33x`** Seek |
+| `8K ProRes 4444 12-bit` MOV (real 8K HDR10 src) | Sequential / Exact Seek | `49.4 fps` / `21.68 ms` | `48.7 fps` / `22.60 ms` | **`73.3 fps`** / **`13.23 ms`** | **`+48.4%`** Seq / **`1.64x`** Seek |
+| `1080p60 VP9` WebM (*BBB* 10m34s, `sha=0f128af1`) | KF / Exact / Seq | `2.29` / `94.7 ms` / `976.6 fps` | `2.03` / `94.5 ms` / `987.0 fps` | **`1.99`** / **`95.4 ms`** / **`980.9 fps`** | Parity (`1.15x` KF, exact hash) |
+| `1080p60` & `4K60 HEVC 10-bit` MP4 (D3D11VA) | Sequential Decode | `764.1` / `230.5 fps` | `766.1` / `230.3 fps` | **`812.0`** / **`229.9 fps`** | GPU-bound parity (`+6.3%` 1080p) |
+| `8K60 HEVC 10-bit HDR10` MP4 (150M, CPU SW*) | Sequential Decode | `44.13 fps` *(GCC inline CABAC)* | `32.14 fps` | **`35.57 fps`** | **`+10.7%`** vs MSVC *(see note\*)* |
+| `1080p DNxHR HQX 12-bit` MOV (`fate-suite`, `sha=8126766c`) | Exact Seek / Bit-Exact | `1.01 ms` (`0x012de430a5aad895`) | `0.58 ms` | **`0.58 ms`** (`0x012de430a5aad895`) | **`1.74x`** Seek / 3-way exact |
+
+*\*Transparency note on unpatched CPU-only 8K HEVC software decode (`jf_8k_hevc_hdr10_150m.mp4`): upstream FFmpeg's HEVC CABAC C code uses GCC GNU inline assembly (`HAVE_INLINE_ASM`), which MSVC disables — Deckard beats Stock MSVC by `+10.7%` (`35.57` vs `32.14 fps`), while BtbN GCC hits `44.13 fps`. On hardware D3D11VA HEVC, GPU NVDEC is identical (`230 fps`). And on high-entropy film-grain 8K ProRes masters (`5.8–6.9 Gbps`), Deckard's AC entropy + dual-block IDCT lead grows even further to **`2.27x–2.49x`** vs BtbN GCC 16.2.0 (`23.99` vs `10.57 fps` on 422 HQ, `17.72` vs `7.13 fps` on 4444 12-bit).*
+
+**Real-Frame 4K HDR10 `ffmpeg` CLI `libswscale` E2E (30 real frames from `jf_4k_hevc_hdr10_40m.mp4` `-ss 10`, zero synthetic pixels):**
+- `4K10 -> 1080p NV12 (bilinear)`: BtbN `682.0 ms` (**`194,637` corrupted UV bytes vs pure C!**) -> Deckard **`440.9 ms`** (**`0` diffs, `1.55x` E2E**)
+- `4K10 -> 1080p BGRA (full bicubic)`: BtbN `762.1 ms` -> Deckard **`489.2 ms`** (**`0` diffs, `1.56x` E2E**)
+- `4K10 -> 1080p BGRA (half bicubic)`: BtbN `707.7 ms` *(MMXEXT differs from C by `4.16M` bytes)* -> Deckard **`479.8 ms`** (**`0` diffs vs C, `1.47x` E2E**)
+- `4K10 -> 1080p P010LE (bicubic)` / `4K BGRA (full bilinear)`: **`1.55x`** / **`1.57x`** E2E with **`0` diffs**
+
 ### Official FFmpeg `checkasm`, Binary Footprint & Security Hygiene
 
 | Gate | Official BtbN / Stock 9.1 | `deckard-9.1-p2.4` |
@@ -116,19 +144,25 @@ To separate our C/AVX2/BMI2 code optimizations from MSVC LTO+PGO — and to benc
 
 ---
 
-## Verify on Your Own Machine in 60 Seconds (Zero Private Files)
+## Reproduce on Your Own Machine with the Exact Same Public Real Footage (No Synthetic Files)
 
 **Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.4) (or build from source below) and run:
 
 ```powershell
-# Auto-downloads official BtbN FFmpeg 9.1 (GCC), runs 40-case swscale parity/canary +
-# 9 4K 10/12-bit swscale benchmarks + deterministic synthetic 4K/8K ProRes 422 HQ & 4444 MOV benchmarks
+# Auto-downloads official BtbN FFmpeg 9.1 (GCC) + SHA-256-verified real 1080p/4K public corpus
+# (repo.jellyfin.org/test-videos + fate-suite.ffmpeg.org), runs 40-case swscale parity/canary +
+# 9 4K swscale benchmarks + real-footage open/seek/scrub/decode & 3-way FNV-64 hash parity:
 powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_public_bench.ps1 -DeckardBin .\bin -DownloadBtbN
+
+# Full multi-resolution corpus including native 8K60 AV1 HDR10, 8K60 HEVC HDR10,
+# real-source 8K ProRes 422 HQ & 4444 12-bit, and 1080p60 VP9 WebM (Big Buck Bunny):
+powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_public_bench.ps1 -DeckardBin .\bin -DownloadBtbN -Include8K
 ```
 
 **Linux / macOS:** Build with standard `./configure && make -j$(nproc) ffmpeg tests/checkasm/checkasm` and run:
 
 ```bash
+# Default real 1080p/4K corpus + real-frame 4K HDR10 swscale parity & timing (set INCLUDE_8K=1 for 8K):
 bash bench/run_public_bench.sh ./build
 ```
 

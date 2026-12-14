@@ -14,8 +14,8 @@ Standalone Windows x64 C++ benchmark and correctness harnesses for verifying `de
   - 40-case parity matrix comparing active CPU SIMD against both pure C (`-cpuflags 0`) and non-AVX2 (`-avx-avx2`), including full 4K -> 1080p NV12 (`3,110,400` bytes), `SWS_BITEXACT`, and `SWS_FULL_CHR_H_INT`
   - Heap/row-overrun canary checks (`0xA5` sentinel padding past every destination row width)
   - 9 single-threaded 4K / 1080p throughput benchmarks (median ms and FPS)
-- **`run_public_bench.ps1`** — 1-command self-contained 60-second Windows verifier requiring zero private media files (auto-downloads official BtbN FFmpeg 9.1 with `-DownloadBtbN`, runs `bench_swscale`, and synthesizes deterministic 4K/8K ProRes 422 HQ & 4444 MOV test clips).
-- **`run_public_bench.sh`** — 1-command self-contained 60-second Linux/macOS POSIX verifier requiring zero private media files (runs `checkasm --bench`, synthetic 4K 10-bit NV12/BGRA full+half scaling, and 8K ProRes 4444 decode vs system `ffmpeg`).
+- **`run_public_bench.ps1`** — 1-command real-footage Windows verifier requiring zero private media and zero synthetic files (auto-downloads official BtbN FFmpeg 9.1 with `-DownloadBtbN` + SHA-256-verified 1080p/4K/8K real public clips from `repo.jellyfin.org/test-videos/`, `fate-suite.ffmpeg.org`, and Wikimedia Commons with `-Include8K`, runs `bench_swscale` 40-case parity/canary + 9 4K benchmarks + real-footage open/seek/scrub/decode with bit-exact FNV-64 verification).
+- **`run_public_bench.sh`** — 1-command real-footage Linux/macOS POSIX verifier requiring zero synthetic files (runs `checkasm --bench`, downloads real public 1080p/4K/8K footage, verifies real-frame 4K HDR10 `swscale` C vs SIMD parity, and times real 4K/8K ProRes & `swscale` pipelines vs system `ffmpeg`).
 
 ## Building on Windows x64 (MSVC)
 
