@@ -294,6 +294,20 @@ NEON_INPUT(rgba32);
 NEON_INPUT_DOTPROD(bgra32);
 NEON_INPUT_DOTPROD(rgba32);
 
+void ff_p010LEToY_neon(uint8_t *dst, const uint8_t *src, const uint8_t *,
+                       const uint8_t *, int w, uint32_t *coeffs, void *);
+void ff_p012LEToY_neon(uint8_t *dst, const uint8_t *src, const uint8_t *,
+                       const uint8_t *, int w, uint32_t *coeffs, void *);
+void ff_p010LEToUV_neon(uint8_t *, uint8_t *, const uint8_t *,
+                        const uint8_t *, const uint8_t *, int w,
+                        uint32_t *coeffs, void *);
+void ff_p012LEToUV_neon(uint8_t *, uint8_t *, const uint8_t *,
+                        const uint8_t *, const uint8_t *, int w,
+                        uint32_t *coeffs, void *);
+void ff_p016LEToUV_neon(uint8_t *, uint8_t *, const uint8_t *,
+                        const uint8_t *, const uint8_t *, int w,
+                        uint32_t *coeffs, void *);
+
 void ff_lumRangeFromJpeg8_neon(int16_t *dst, int width,
                                uint32_t coeff, int64_t offset);
 void ff_chrRangeFromJpeg8_neon(int16_t *dstU, int16_t *dstV, int width,
@@ -428,6 +442,17 @@ av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
                 c->chrToYV12 = ff_rgba32ToUV_half_neon;
             else
                 c->chrToYV12 = ff_rgba32ToUV_neon;
+            break;
+        case AV_PIX_FMT_P010LE:
+            c->lumToYV12 = ff_p010LEToY_neon;
+            c->chrToYV12 = ff_p010LEToUV_neon;
+            break;
+        case AV_PIX_FMT_P012LE:
+            c->lumToYV12 = ff_p012LEToY_neon;
+            c->chrToYV12 = ff_p012LEToUV_neon;
+            break;
+        case AV_PIX_FMT_P016LE:
+            c->chrToYV12 = ff_p016LEToUV_neon;
             break;
         default:
             break;

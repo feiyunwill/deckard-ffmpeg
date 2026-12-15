@@ -41,7 +41,12 @@ jobs:
         run: |
           LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
             ./build/ffmpeg -version
-          ./build/tests/checkasm/checkasm
+          if ! ./build/tests/checkasm/checkasm > checkasm.log 2>&1; then
+            cat checkasm.log
+            echo "::error::$(tail -n 25 checkasm.log | tr '\n' ' ')"
+            exit 1
+          fi
+          cat checkasm.log
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity
         run: |
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
@@ -90,9 +95,39 @@ jobs:
             --enable-parser=h264,hevc,vp9,av1,aac \
             --enable-filter=scale,format,null
       - name: Build FFmpeg & checkasm on ARM64
-        run: make -C build -j$(sysctl -n hw.ncpu) ffmpeg ffprobe tests/checkasm/checkasm
-      - name: Run full ARM64 checkasm
-        run: ./build/tests/checkasm/checkasm
+        run: |
+          if ! make -C build -j$(sysctl -n hw.ncpu) ffmpeg ffprobe tests/checkasm/checkasm > build.log 2>&1; then
+            tail -n 60 build.log
+            echo "::error::$(tail -n 25 build.log | tr '\n' ' ')"
+            exit 1
+          fi
+      - name: Run full ARM64 checkasm, ProRes NEON & P010LE parity/bench
+        run: |
+          if ! ./build/tests/checkasm/checkasm > checkasm.log 2>&1; then
+            cat checkasm.log
+            echo "::error::$(tail -n 25 checkasm.log | tr '\n' ' ')"
+            exit 1
+          fi
+          cat checkasm.log
+          BENCH=$(./build/tests/checkasm/checkasm --test=proresdsp --bench 2>&1)
+          echo "$BENCH"
+          echo "::notice title=Apple Silicon ProRes NEON Bench::$(echo "$BENCH" | tr '\n' ' ')"
+          DYLD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter \
+          python3 -c '
+          import subprocess, hashlib
+          raw = "/tmp/in_p010.raw"
+          w, h = 130, 66
+          data = bytearray()
+          for i in range(w * h + w * (h // 2)):
+              v = ((i * 2654435761 >> 22) & 1023) << 6
+              data += v.to_bytes(2, "little")
+          open(raw, "wb").write(data)
+          for pix in ["p010le", "p012le", "p016le"]:
+              c_out = subprocess.check_output(["./build/ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", pix, "-s", f"{w}x{h}", "-i", raw, "-cpuflags", "0", "-vf", "scale=64:32:flags=bicubic", "-pix_fmt", "bgra", "-f", "rawvideo", "-"])
+              n_out = subprocess.check_output(["./build/ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", pix, "-s", f"{w}x{h}", "-i", raw, "-vf", "scale=64:32:flags=bicubic", "-pix_fmt", "bgra", "-f", "rawvideo", "-"])
+              assert c_out == n_out and len(c_out) > 0, f"MISMATCH on {pix}"
+              print("PASS ARM64 NEON", pix, hashlib.sha256(n_out).hexdigest()[:16])
+          '
 
   windows-x64-msvc:
     name: Windows x64 (MSVC LTO + 40-case swscale parity)

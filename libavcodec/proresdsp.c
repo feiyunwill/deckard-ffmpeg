@@ -171,7 +171,8 @@ static void prores_idct_put_bayer_12_c(uint16_t *out, ptrdiff_t linesize,
 
 av_cold void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample)
 {
-    dsp->idct_put2 = NULL;
+    dsp->idct_put2  = NULL;
+    dsp->idct_put2h = NULL;
     if (bits_per_raw_sample == 10) {
         dsp->idct_put = prores_idct_put_10_c;
         dsp->idct_permutation_type = FF_IDCT_PERM_NONE;
@@ -184,6 +185,8 @@ av_cold void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample)
 
 #if ARCH_X86 && HAVE_X86ASM
     ff_proresdsp_init_x86(dsp, bits_per_raw_sample);
+#elif ARCH_AARCH64
+    ff_proresdsp_init_aarch64(dsp, bits_per_raw_sample);
 #endif
 
     ff_init_scantable_permutation(dsp->idct_permutation,

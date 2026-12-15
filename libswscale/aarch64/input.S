@@ -401,3 +401,96 @@ endfunc
 
 DISABLE_DOTPROD
 #endif
+
+/*
+ * P010LE / P012LE / P016LE semi-planar 10/12/16-bit NEON input readers
+ * (accelerates VideoToolbox / D3D11VA / VAAPI native P010LE frames on ARM64).
+ */
+.macro p01x_to_y_neon name, shift
+function ff_\name\()LEToY_neon, export=1
+        cmp             w4, #0
+        b.le            3f
+        cmp             w4, #16
+        b.lt            2f
+1:
+        ld1             {v0.8h, v1.8h}, [x1], #32
+        sub             w4, w4, #16
+        ushr            v0.8h, v0.8h, #\shift
+        ushr            v1.8h, v1.8h, #\shift
+        st1             {v0.8h, v1.8h}, [x0], #32
+        cmp             w4, #16
+        b.ge            1b
+2:
+        cmp             w4, #8
+        b.lt            4f
+        ld1             {v0.8h}, [x1], #16
+        sub             w4, w4, #8
+        ushr            v0.8h, v0.8h, #\shift
+        st1             {v0.8h}, [x0], #16
+4:
+        cbz             w4, 3f
+5:
+        ldrh            w9, [x1], #2
+        subs            w4, w4, #1
+        lsr             w9, w9, #\shift
+        strh            w9, [x0], #2
+        b.gt            5b
+3:
+        ret
+endfunc
+.endm
+
+.macro p01x_to_uv_neon name, shift
+function ff_\name\()LEToUV_neon, export=1
+        cmp             w5, #0
+        b.le            3f
+        cmp             w5, #16
+        b.lt            2f
+1:
+        ld2             {v0.8h, v1.8h}, [x3], #32
+        ld2             {v2.8h, v3.8h}, [x3], #32
+        sub             w5, w5, #16
+    .if \shift > 0
+        ushr            v0.8h, v0.8h, #\shift
+        ushr            v1.8h, v1.8h, #\shift
+        ushr            v2.8h, v2.8h, #\shift
+        ushr            v3.8h, v3.8h, #\shift
+    .endif
+        stp             q0, q2, [x0], #32
+        stp             q1, q3, [x1], #32
+        cmp             w5, #16
+        b.ge            1b
+2:
+        cmp             w5, #8
+        b.lt            4f
+        ld2             {v0.8h, v1.8h}, [x3], #32
+        sub             w5, w5, #8
+    .if \shift > 0
+        ushr            v0.8h, v0.8h, #\shift
+        ushr            v1.8h, v1.8h, #\shift
+    .endif
+        st1             {v0.8h}, [x0], #16
+        st1             {v1.8h}, [x1], #16
+4:
+        cbz             w5, 3f
+5:
+        ldrh            w9,  [x3], #2
+        ldrh            w10, [x3], #2
+        subs            w5, w5, #1
+    .if \shift > 0
+        lsr             w9,  w9,  #\shift
+        lsr             w10, w10, #\shift
+    .endif
+        strh            w9,  [x0], #2
+        strh            w10, [x1], #2
+        b.gt            5b
+3:
+        ret
+endfunc
+.endm
+
+p01x_to_y_neon  p010, 6
+p01x_to_y_neon  p012, 4
+p01x_to_uv_neon p010, 6
+p01x_to_uv_neon p012, 4
+p01x_to_uv_neon p016, 0
