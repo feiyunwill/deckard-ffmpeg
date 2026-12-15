@@ -203,6 +203,25 @@ idct_fn
     pmullw         m%1, m14
 %endmacro
 
+%macro LOAD_DUAL2_QMAT 2 ; reg_num, row_byte_off (separate blk0/blk1 pointers)
+    mova           xm%1, [blk0q + %2]
+    vinserti128    m%1, m%1, [blk1q + %2], 1
+    vbroadcasti128 m14, [qmatq + %2]
+    pmullw         m%1, m14
+%endmacro
+
+%macro ZERO_DUAL2_BLOCKS 0
+    vpxor          m14, m14, m14
+    vmovdqa [blk0q +  0], m14
+    vmovdqa [blk0q + 32], m14
+    vmovdqa [blk0q + 64], m14
+    vmovdqa [blk0q + 96], m14
+    vmovdqa [blk1q +  0], m14
+    vmovdqa [blk1q + 32], m14
+    vmovdqa [blk1q + 64], m14
+    vmovdqa [blk1q + 96], m14
+%endmacro
+
 INIT_YMM avx2
 cglobal prores_idct_put2_10, 5, 6, 15, 384, out0, out1, lsize, block, qmat, lsize3
     LOAD_DUAL_QMAT 10,  0
@@ -293,6 +312,74 @@ cglobal prores_idct_put2_10, 5, 6, 15, 384, out0, out1, lsize, block, qmat, lsiz
     movu [out0q + lsizeq  ], m11
     movu [out0q + lsizeq*2], m9
     movu [out0q + lsize3q ], m10
+    RET
+
+INIT_YMM avx2
+cglobal prores_idct_put2h_10, 5, 6, 15, 384, out, lsize, blk0, blk1, qmat, lsize3
+    LOAD_DUAL2_QMAT 10,  0
+    LOAD_DUAL2_QMAT  8, 32
+    LOAD_DUAL2_QMAT 13, 64
+    LOAD_DUAL2_QMAT 12, 96
+    paddw          m10, [pw_1_256]
+
+    IDCT10_EVEN_YMM 0
+
+    LOAD_DUAL2_QMAT 10,  16
+    LOAD_DUAL2_QMAT  8,  48
+    LOAD_DUAL2_QMAT 13,  80
+    LOAD_DUAL2_QMAT 11, 112
+    ZERO_DUAL2_BLOCKS
+
+    IDCT10_ODD_SHPK_YMM 0, 15
+
+    TRANSPOSE8x8W  8, 0, 1, 2, 4, 11, 9, 10, 3
+    mova           [rsp + 256], m0
+    mova           [rsp + 288], m2
+    mova           [rsp + 320], m11
+    mova           [rsp + 352], m10
+    SWAP           8, 10
+    SWAP           1,  8
+    SWAP           4, 13
+    SWAP           9, 12
+
+    paddw          m10, [pw_88_256]
+    IDCT10_EVEN_YMM 0
+
+    mova           m10, [rsp + 256]
+    mova           m8,  [rsp + 288]
+    mova           m13, [rsp + 320]
+    mova           m11, [rsp + 352]
+    IDCT10_ODD_SHPK_YMM 0, 18
+
+    mova   m3, [pw_4_256]
+    mova   m5, [pw_1019_256]
+    pmaxsw m8,  m3
+    pmaxsw m0,  m3
+    pmaxsw m1,  m3
+    pmaxsw m2,  m3
+    pmaxsw m4,  m3
+    pmaxsw m11, m3
+    pmaxsw m9,  m3
+    pmaxsw m10, m3
+    pminsw m8,  m5
+    pminsw m0,  m5
+    pminsw m1,  m5
+    pminsw m2,  m5
+    pminsw m4,  m5
+    pminsw m11, m5
+    pminsw m9,  m5
+    pminsw m10, m5
+
+    lea         lsize3q, [lsizeq * 3]
+    movu [outq           ], m8
+    movu [outq + lsizeq  ], m0
+    movu [outq + lsizeq*2], m1
+    movu [outq + lsize3q ], m2
+    lea  outq, [outq + lsizeq * 4]
+    movu [outq           ], m4
+    movu [outq + lsizeq  ], m11
+    movu [outq + lsizeq*2], m9
+    movu [outq + lsize3q ], m10
     RET
 
 %macro IDCT12_EVEN_YMM 2 ; rsp_base, round_const
@@ -530,6 +617,99 @@ cglobal prores_idct_put2_12, 5, 6, 16, 384, out0, out1, lsize, block, qmat, lsiz
     movu           [out0q + lsizeq  ], m11
     movu           [out0q + lsizeq*2], m9
     movu           [out0q + lsize3q ], m10
+    RET
+
+INIT_YMM avx2
+cglobal prores_idct_put2h_12, 5, 6, 16, 384, out, lsize, blk0, blk1, qmat, lsize3
+    LOAD_DUAL2_QMAT 10,  0
+    LOAD_DUAL2_QMAT  8, 32
+    LOAD_DUAL2_QMAT 13, 64
+    LOAD_DUAL2_QMAT 12, 96
+
+    paddw          m15, m10, [pw_1_256]
+    psraw          m15, 1
+    mova           [rsp + 288], m15
+    por            m15, m8, m13
+    por            m15, m15, m12
+    mova           [rsp + 256], m15
+
+    IDCT12_EVEN_YMM 0, pd_round_row12
+
+    LOAD_DUAL2_QMAT 10,  16
+    LOAD_DUAL2_QMAT  8,  48
+    LOAD_DUAL2_QMAT 13,  80
+    LOAD_DUAL2_QMAT 11, 112
+    ZERO_DUAL2_BLOCKS
+
+    por            m15, m10, m8
+    por            m15, m15, m13
+    por            m15, m15, m11
+    por            m15, m15, [rsp + 256]
+    pxor           m14, m14
+    pcmpeqw        m15, m14
+    mova           [rsp + 256], m15
+
+    IDCT12_ODD_SHPK_YMM 0, 16
+
+    mova           m14, [rsp + 256]
+    mova           m15, [rsp + 288]
+    pblendvb       m8,  m8,  m15, m14
+    pblendvb       m0,  m0,  m15, m14
+    pblendvb       m1,  m1,  m15, m14
+    pblendvb       m2,  m2,  m15, m14
+    pblendvb       m4,  m4,  m15, m14
+    pblendvb       m11, m11, m15, m14
+    pblendvb       m9,  m9,  m15, m14
+    pblendvb       m10, m10, m15, m14
+
+    TRANSPOSE8x8W  8, 0, 1, 2, 4, 11, 9, 10, 3
+    mova           [rsp + 256], m0
+    mova           [rsp + 288], m2
+    mova           [rsp + 320], m11
+    mova           [rsp + 352], m10
+    SWAP           8, 10
+    SWAP           1,  8
+    SWAP           4, 13
+    SWAP           9, 12
+
+    paddw          m10, [pw_col_bias_12_256]
+    IDCT12_EVEN_YMM 0, pd_col_round12_w4
+
+    mova           m10, [rsp + 256]
+    mova           m8,  [rsp + 288]
+    mova           m13, [rsp + 320]
+    mova           m11, [rsp + 352]
+    IDCT12_ODD_SHPK_YMM 0, 17
+
+    mova           m3, [pw_4_256]
+    mova           m5, [pw_4091_256]
+    pmaxsw         m8,  m3
+    pmaxsw         m0,  m3
+    pmaxsw         m1,  m3
+    pmaxsw         m2,  m3
+    pmaxsw         m4,  m3
+    pmaxsw         m11, m3
+    pmaxsw         m9,  m3
+    pmaxsw         m10, m3
+    pminsw         m8,  m5
+    pminsw         m0,  m5
+    pminsw         m1,  m5
+    pminsw         m2,  m5
+    pminsw         m4,  m5
+    pminsw         m11, m5
+    pminsw         m9,  m5
+    pminsw         m10, m5
+
+    lea            lsize3q, [lsizeq * 3]
+    movu           [outq           ], m8
+    movu           [outq + lsizeq  ], m0
+    movu           [outq + lsizeq*2], m1
+    movu           [outq + lsize3q ], m2
+    lea            outq, [outq + lsizeq * 4]
+    movu           [outq           ], m4
+    movu           [outq + lsizeq  ], m11
+    movu           [outq + lsizeq*2], m9
+    movu           [outq + lsize3q ], m10
     RET
 %endif
 

@@ -55,6 +55,7 @@ typedef struct ProresDSPContext {
     uint8_t idct_permutation[64];
     void (*idct_put)(uint16_t *out, ptrdiff_t linesize, int16_t *block, const int16_t *qmat);
     void (*idct_put2)(uint16_t *out0, uint16_t *out1, ptrdiff_t linesize, int16_t *block, const int16_t *qmat);
+    void (*idct_put2h)(uint16_t *out, ptrdiff_t linesize, int16_t *blk0, int16_t *blk1, const int16_t *qmat);
     void (*idct_put_bayer)(uint16_t *out, ptrdiff_t linesize, int32_t *block, const int16_t *qmat,
                            const uint16_t *lin_curve);
     int  (*decode_ac_dual5)(ProresAcDualState *st);

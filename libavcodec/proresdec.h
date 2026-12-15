@@ -59,6 +59,8 @@ typedef struct {
     const uint8_t *scan;
     int first_field;
     int alpha_info;
+    int16_t *thread_blocks;
+    int thread_blocks_cap;
     void (*unpack_alpha)(GetBitContext *gb, uint16_t *dst, int num_coeffs, const int num_bits);
     enum AVPixelFormat pix_fmt;
 } ProresContext;

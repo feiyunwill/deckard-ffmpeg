@@ -28,6 +28,7 @@
 
 #include "config_components.h"
 
+#include "libavutil/cpu.h"
 #include "libavutil/internal.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
@@ -930,7 +931,16 @@ static void put_luma_blocks(const ProresContext *ctx, int mb_count,
                             int16_t *block, const int16_t *qmat)
 {
     int i;
-    if (ctx->prodsp.idct_put2) {
+    if (ctx->prodsp.idct_put2h) {
+        /* 2 contiguous 8-row strips + in-place consume-and-zero of block[] */
+        uint16_t *dst_bot = dst + 4 * dst_stride;
+        for (i = 0; i < mb_count; i++)
+            ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
+                                   block + (i << 8), block + (i << 8) + 64, qmat);
+        for (i = 0; i < mb_count; i++)
+            ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
+                                   block + (i << 8) + 128, block + (i << 8) + 192, qmat);
+    } else if (ctx->prodsp.idct_put2) {
         for (i = 0; i < mb_count; i++) {
             ctx->prodsp.idct_put2(dst,                dst + 8,                dst_stride, block + (0 << 6), qmat);
             ctx->prodsp.idct_put2(dst + 4*dst_stride, dst + 4*dst_stride + 8, dst_stride, block + (2 << 6), qmat);
@@ -955,7 +965,30 @@ static void put_chroma_blocks(const ProresContext *ctx, int mb_count,
                               int log2_blocks_per_mb)
 {
     int i, j;
-    if (ctx->prodsp.idct_put2) {
+    if (ctx->prodsp.idct_put2h) {
+        uint16_t *dst_bot = dst + 4 * dst_stride;
+        if (log2_blocks_per_mb == 2) {
+            for (i = 0; i < mb_count; i++)
+                ctx->prodsp.idct_put2h(dst + (i << 4), dst_stride,
+                                       block + (i << 8), block + (i << 8) + 128, qmat);
+            for (i = 0; i < mb_count; i++)
+                ctx->prodsp.idct_put2h(dst_bot + (i << 4), dst_stride,
+                                       block + (i << 8) + 64, block + (i << 8) + 192, qmat);
+        } else {
+            for (i = 0; i + 1 < mb_count; i += 2)
+                ctx->prodsp.idct_put2h(dst + (i << 3), dst_stride,
+                                       block + (i << 7), block + ((i + 1) << 7), qmat);
+            for (i = 0; i + 1 < mb_count; i += 2)
+                ctx->prodsp.idct_put2h(dst_bot + (i << 3), dst_stride,
+                                       block + (i << 7) + 64, block + ((i + 1) << 7) + 64, qmat);
+            if (mb_count & 1) {
+                i = mb_count - 1;
+                ctx->prodsp.idct_put2(dst + (i << 3), dst_bot + (i << 3),
+                                      dst_stride, block + (i << 7), qmat);
+                memset(block + (i << 7), 0, 128 * sizeof(int16_t));
+            }
+        }
+    } else if (ctx->prodsp.idct_put2) {
         for (i = 0; i < mb_count; i++) {
             for (j = 0; j < log2_blocks_per_mb; j++) {
                 ctx->prodsp.idct_put2(dst, dst + 4 * dst_stride, dst_stride, block, qmat);
@@ -1029,15 +1062,14 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
     return 0;
 }
 
-static int decode_slice_chroma_dual(AVCodecContext *avctx, SliceContext *slice,
-                                    uint16_t *dst_u, uint16_t *dst_v, int dst_stride,
-                                    const uint8_t *buf_u, unsigned u_size,
-                                    const uint8_t *buf_v, unsigned v_size,
-                                    const int16_t *qmat, int log2_blocks_per_mb)
+static int decode_slice_chroma_dual_buf(AVCodecContext *avctx, SliceContext *slice,
+                                        uint16_t *dst_u, uint16_t *dst_v, int dst_stride,
+                                        const uint8_t *buf_u, unsigned u_size,
+                                        const uint8_t *buf_v, unsigned v_size,
+                                        const int16_t *qmat, int log2_blocks_per_mb,
+                                        int16_t *blocks_u, int16_t *blocks_v)
 {
     const ProresContext *ctx = avctx->priv_data;
-    LOCAL_ALIGNED_32(int16_t, blocks_u, [8*4*64]);
-    LOCAL_ALIGNED_32(int16_t, blocks_v, [8*4*64]);
     int blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
     unsigned bit_idx_u, bit_idx_v, valid_u, valid_v;
     uint64_t bb_u, bb_v;
@@ -1049,13 +1081,19 @@ static int decode_slice_chroma_dual(AVCodecContext *avctx, SliceContext *slice,
         return decode_slice_chroma(avctx, slice, dst_v, dst_stride, buf_v, v_size, qmat, log2_blocks_per_mb);
     }
 
-    memset(blocks_u, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
-    memset(blocks_v, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+    if (!ctx->prodsp.idct_put2h) {
+        memset(blocks_u, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+        memset(blocks_v, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+    }
 
     if (decode_dc_coeffs(buf_u, u_size, blocks_u, blocks_per_slice, &bit_idx_u, &bb_u, &valid_u) < 0 ||
         decode_dc_coeffs(buf_v, v_size, blocks_v, blocks_per_slice, &bit_idx_v, &bb_v, &valid_v) < 0 ||
         decode_ac_coeffs_dual(avctx, buf_u, u_size, bit_idx_u, blocks_u,
                               buf_v, v_size, bit_idx_v, blocks_v, blocks_per_slice) < 0) {
+        if (ctx->prodsp.idct_put2h) {
+            memset(blocks_u, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+            memset(blocks_v, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+        }
         /* Preserve exact single-plane error isolation & logging on damaged slices */
         if ((ret = decode_slice_chroma(avctx, slice, dst_u, dst_stride, buf_u, u_size, qmat, log2_blocks_per_mb)) < 0)
             return ret;
@@ -1065,6 +1103,24 @@ static int decode_slice_chroma_dual(AVCodecContext *avctx, SliceContext *slice,
     put_chroma_blocks(ctx, slice->mb_count, dst_u, dst_stride, blocks_u, qmat, log2_blocks_per_mb);
     put_chroma_blocks(ctx, slice->mb_count, dst_v, dst_stride, blocks_v, qmat, log2_blocks_per_mb);
     return 0;
+}
+
+static int decode_slice_chroma_dual(AVCodecContext *avctx, SliceContext *slice,
+                                    uint16_t *dst_u, uint16_t *dst_v, int dst_stride,
+                                    const uint8_t *buf_u, unsigned u_size,
+                                    const uint8_t *buf_v, unsigned v_size,
+                                    const int16_t *qmat, int log2_blocks_per_mb)
+{
+    LOCAL_ALIGNED_32(int16_t, blocks_u, [8*4*64]);
+    LOCAL_ALIGNED_32(int16_t, blocks_v, [8*4*64]);
+    if (avctx->priv_data && ((const ProresContext *)avctx->priv_data)->prodsp.idct_put2h) {
+        int blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
+        memset(blocks_u, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+        memset(blocks_v, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+    }
+    return decode_slice_chroma_dual_buf(avctx, slice, dst_u, dst_v, dst_stride,
+                                        buf_u, u_size, buf_v, v_size,
+                                        qmat, log2_blocks_per_mb, blocks_u, blocks_v);
 }
 
 /**
@@ -1219,8 +1275,6 @@ static int decode_slice_pair_thread(AVCodecContext *avctx, void *arg, int jobnr,
     LOCAL_ALIGNED_32(int16_t, qm_l1, [64]);
     LOCAL_ALIGNED_32(int16_t, qm_c1, [64]);
     const int16_t *p_qm_l1, *p_qm_c1;
-    LOCAL_ALIGNED_32(int16_t, blocks_y0, [8*4*64]);
-    LOCAL_ALIGNED_32(int16_t, blocks_y1, [8*4*64]);
     unsigned bit_idx0, bit_idx1, valid0, valid1;
     uint64_t bb0, bb1;
 
@@ -1316,47 +1370,60 @@ static int decode_slice_pair_thread(AVCodecContext *avctx, void *arg, int jobnr,
         dy1  += pic->linesize[0]; du1 += pic->linesize[1]; dv1 += pic->linesize[2]; off1 += pic->linesize[3];
     }
 
-    /* 1. Interleaved dual-slice Luma decode */
+    /* 1. Interleaved dual-slice Luma decode using persistent 8 KB/thread L1D-hot zeroed scratch.
+     *    put_luma_blocks() consumes and re-zeroes by0/by1 in-place, so chroma immediately reuses
+     *    the exact same 8 KB L1D-hot buffers (keeping 2 SMT threads within 16 KB of L1D). */
     blocks_per_slice = s0->mb_count << 2;
-    memset(blocks_y0, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
-    memset(blocks_y1, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+    if (ctx->prodsp.idct_put2h && ctx->thread_blocks &&
+        (unsigned)threadnr < (unsigned)ctx->thread_blocks_cap) {
+        int16_t *by0 = ctx->thread_blocks + (size_t)threadnr * 2 * 2048;
+        int16_t *by1 = by0 + 2048;
 
-    if (decode_dc_coeffs(b0, y0, blocks_y0, blocks_per_slice, &bit_idx0, &bb0, &valid0) < 0 ||
-        decode_dc_coeffs(b1, y1, blocks_y1, blocks_per_slice, &bit_idx1, &bb1, &valid1) < 0 ||
-        decode_ac_coeffs_dual(avctx, b0, y0, bit_idx0, blocks_y0,
-                              b1, y1, bit_idx1, blocks_y1, blocks_per_slice) < 0) {
-        decode_slice_thread(avctx, arg, idx0, threadnr);
-        return decode_slice_thread(avctx, arg, idx1, threadnr);
-    }
+        if (decode_dc_coeffs(b0, y0, by0, blocks_per_slice, &bit_idx0, &bb0, &valid0) < 0 ||
+            decode_dc_coeffs(b1, y1, by1, blocks_per_slice, &bit_idx1, &bb1, &valid1) < 0 ||
+            decode_ac_coeffs_dual(avctx, b0, y0, bit_idx0, by0,
+                                  b1, y1, bit_idx1, by1, blocks_per_slice) < 0) {
+            memset(by0, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+            memset(by1, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+            decode_slice_thread(avctx, arg, idx0, threadnr);
+            return decode_slice_thread(avctx, arg, idx1, threadnr);
+        }
 
-    put_luma_blocks(ctx, s0->mb_count, (uint16_t*)dy0, luma_stride, blocks_y0, qm_l0);
-    put_luma_blocks(ctx, s1->mb_count, (uint16_t*)dy1, luma_stride, blocks_y1, p_qm_l1);
+        put_luma_blocks(ctx, s0->mb_count, (uint16_t*)dy0, luma_stride, by0, qm_l0);
+        put_luma_blocks(ctx, s1->mb_count, (uint16_t*)dy1, luma_stride, by1, p_qm_l1);
 
-    /* 2. Interleaved U+V chroma decode for slice 0 and slice 1 */
-    if (!(avctx->flags & AV_CODEC_FLAG_GRAY)) {
-        if (decode_slice_chroma_dual(avctx, s0, (uint16_t*)du0, (uint16_t*)dv0, chroma_stride,
-                                     b0 + y0, u0, b0 + y0 + u0, v0, qm_c0, log2_chroma_blocks_per_mb) >= 0) {
+        /* 2. Interleaved U+V chroma decode reusing now-zeroed L1D-hot by0/by1 */
+        if (!(avctx->flags & AV_CODEC_FLAG_GRAY)) {
+            if (decode_slice_chroma_dual_buf(avctx, s0, (uint16_t*)du0, (uint16_t*)dv0, chroma_stride,
+                                             b0 + y0, u0, b0 + y0 + u0, v0, qm_c0,
+                                             log2_chroma_blocks_per_mb, by0, by1) >= 0) {
+                if (ctx->alpha_info && pic->data[3] && a0)
+                    decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off0), luma_stride,
+                                       b0 + y0 + u0 + v0, a0, s0->mb_count);
+                s0->ret = 0;
+            }
+            if (decode_slice_chroma_dual_buf(avctx, s1, (uint16_t*)du1, (uint16_t*)dv1, chroma_stride,
+                                             b1 + y1, u1, b1 + y1 + u1, v1, p_qm_c1,
+                                             log2_chroma_blocks_per_mb, by0, by1) >= 0) {
+                if (ctx->alpha_info && pic->data[3] && a1)
+                    decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off1), luma_stride,
+                                       b1 + y1 + u1 + v1, a1, s1->mb_count);
+                s1->ret = 0;
+            }
+        } else {
             if (ctx->alpha_info && pic->data[3] && a0)
                 decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off0), luma_stride,
                                    b0 + y0 + u0 + v0, a0, s0->mb_count);
-            s0->ret = 0;
-        }
-        if (decode_slice_chroma_dual(avctx, s1, (uint16_t*)du1, (uint16_t*)dv1, chroma_stride,
-                                     b1 + y1, u1, b1 + y1 + u1, v1, p_qm_c1, log2_chroma_blocks_per_mb) >= 0) {
             if (ctx->alpha_info && pic->data[3] && a1)
                 decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off1), luma_stride,
                                    b1 + y1 + u1 + v1, a1, s1->mb_count);
+            s0->ret = 0;
             s1->ret = 0;
         }
     } else {
-        if (ctx->alpha_info && pic->data[3] && a0)
-            decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off0), luma_stride,
-                               b0 + y0 + u0 + v0, a0, s0->mb_count);
-        if (ctx->alpha_info && pic->data[3] && a1)
-            decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off1), luma_stride,
-                               b1 + y1 + u1 + v1, a1, s1->mb_count);
-        s0->ret = 0;
-        s1->ret = 0;
+        /* Non-AVX2 / fallback path without in-place consume-and-zero */
+        decode_slice_thread(avctx, arg, idx0, threadnr);
+        return decode_slice_thread(avctx, arg, idx1, threadnr);
     }
 
     return 0;
@@ -1367,6 +1434,13 @@ static int decode_picture(AVCodecContext *avctx)
     ProresContext *ctx = avctx->priv_data;
     int i;
     int error = 0;
+
+    if (ctx->prodsp.idct_put2h && !ctx->thread_blocks) {
+        int cap = FFMAX(avctx->thread_count, FFMAX(av_cpu_count(), 16));
+        ctx->thread_blocks = av_calloc((size_t)cap * 2 * 2048, sizeof(int16_t));
+        if (ctx->thread_blocks)
+            ctx->thread_blocks_cap = cap;
+    }
 
     avctx->execute2(avctx, decode_slice_pair_thread, NULL, NULL, (ctx->slice_count + 1) >> 1);
 
@@ -1469,6 +1543,7 @@ static av_cold int decode_close(AVCodecContext *avctx)
     ProresContext *ctx = avctx->priv_data;
 
     av_freep(&ctx->slices);
+    av_freep(&ctx->thread_blocks);
     av_refstruct_unref(&ctx->hwaccel_picture_private);
 
     return 0;
