@@ -58,6 +58,7 @@ typedef struct Libdav1dContext {
     uint8_t delayed_key_mask;
     int max_frame_delay;
     int apply_grain;
+    int want_grain;
     int operating_point;
     int all_layers;
 } Libdav1dContext;
@@ -227,9 +228,17 @@ static av_cold int libdav1d_init(AVCodecContext *c)
     s.allocator.release_picture_callback = libdav1d_picture_release;
     s.frame_size_limit = c->max_pixels;
     if (dav1d->apply_grain >= 0)
-        s.apply_grain = dav1d->apply_grain;
+        dav1d->want_grain = dav1d->apply_grain;
     else
-        s.apply_grain = !(c->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN);
+        dav1d->want_grain = !(c->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN);
+#if FF_DAV1D_VERSION_AT_LEAST(6,7)
+    /* Apply film grain lazily in libdav1d_receive_frame() so seek-discarded
+     * reference frames (AVDISCARD_NONREF / AV_PKT_FLAG_DISCARD) never pay
+     * display-only film-grain synthesis cost. */
+    s.apply_grain = 0;
+#else
+    s.apply_grain = dav1d->want_grain;
+#endif
 
     s.all_layers = dav1d->all_layers;
     if (dav1d->operating_point >= 0)
@@ -717,6 +726,27 @@ static int libdav1d_receive_frame(AVCodecContext *c, AVFrame *frame)
 
     if (res < 0)
         return res;
+
+#if FF_DAV1D_VERSION_AT_LEAST(6,7)
+    if (dav1d->want_grain && p->frame_hdr->film_grain.present) {
+        const AVPacket *upkt = (const AVPacket *)p->m.user_data.data;
+        const Dav1dFilmGrainData *fg = &p->frame_hdr->film_grain.data;
+        int has_fg = fg->num_y_points || fg->num_uv_points[0] ||
+                     fg->num_uv_points[1] || (fg->clip_to_restricted_range &&
+                                              fg->chroma_scaling_from_luma);
+        if (has_fg && c->skip_frame < AVDISCARD_NONREF &&
+            !(upkt && (upkt->flags & AV_PKT_FLAG_DISCARD))) {
+            Dav1dPicture grained = { 0 };
+            res = dav1d_apply_grain(dav1d->c, &grained, p);
+            if (res < 0) {
+                dav1d_picture_unref(p);
+                return res == DAV1D_ERR(ENOMEM) ? AVERROR(ENOMEM) : AVERROR_EXTERNAL;
+            }
+            dav1d_picture_unref(p);
+            pic = grained;
+        }
+    }
+#endif
 
     av_assert0(p->data[0] && p->allocator_data);
 
