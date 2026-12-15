@@ -88,6 +88,7 @@ typedef struct D3D11VAFramesContext {
     DXGI_FORMAT format;
 
     ID3D11Texture2D *staging_texture;
+    D3D11_TEXTURE2D_DESC staging_desc;
 } D3D11VAFramesContext;
 
 static const struct {
@@ -118,12 +119,12 @@ static const struct {
 
 static void d3d11va_default_lock(void *ctx)
 {
-    WaitForSingleObjectEx(ctx, INFINITE, FALSE);
+    EnterCriticalSection((CRITICAL_SECTION *)ctx);
 }
 
 static void d3d11va_default_unlock(void *ctx)
 {
-    ReleaseMutex(ctx);
+    LeaveCriticalSection((CRITICAL_SECTION *)ctx);
 }
 
 static void d3d11va_frames_uninit(AVHWFramesContext *ctx)
@@ -411,6 +412,7 @@ static int d3d11va_create_staging_texture(AVHWFramesContext *ctx, DXGI_FORMAT fo
         return AVERROR_UNKNOWN;
     }
 
+    ID3D11Texture2D_GetDesc(s->staging_texture, &s->staging_desc);
     return 0;
 }
 
@@ -464,8 +466,7 @@ static int d3d11va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
     }
 
     staging = (ID3D11Resource *)s->staging_texture;
-
-    ID3D11Texture2D_GetDesc(s->staging_texture, &desc);
+    desc = s->staging_desc;
 
     if (download) {
         ID3D11DeviceContext_CopySubresourceRegion(device_hwctx->device_context,
@@ -516,11 +517,17 @@ static int d3d11va_device_init(AVHWDeviceContext *hwdev)
     HRESULT hr;
 
     if (!device_hwctx->lock) {
-        device_hwctx->lock_ctx = CreateMutex(NULL, 0, NULL);
-        if (device_hwctx->lock_ctx == INVALID_HANDLE_VALUE) {
-            av_log(NULL, AV_LOG_ERROR, "Failed to create a mutex\n");
-            return AVERROR(EINVAL);
+        CRITICAL_SECTION *cs = av_malloc(sizeof(*cs));
+        if (!cs) {
+            av_log(NULL, AV_LOG_ERROR, "Failed to allocate critical section\n");
+            return AVERROR(ENOMEM);
         }
+#if HAVE_UWP
+        InitializeCriticalSectionEx(cs, 4000, 0);
+#else
+        InitializeCriticalSectionAndSpinCount(cs, 4000);
+#endif
+        device_hwctx->lock_ctx = cs;
         device_hwctx->lock   = d3d11va_default_lock;
         device_hwctx->unlock = d3d11va_default_unlock;
     }
@@ -573,9 +580,12 @@ static void d3d11va_device_uninit(AVHWDeviceContext *hwdev)
     }
 
     if (device_hwctx->lock == d3d11va_default_lock) {
-        CloseHandle(device_hwctx->lock_ctx);
-        device_hwctx->lock_ctx = INVALID_HANDLE_VALUE;
-        device_hwctx->lock = NULL;
+        if (device_hwctx->lock_ctx) {
+            DeleteCriticalSection((CRITICAL_SECTION *)device_hwctx->lock_ctx);
+            av_freep(&device_hwctx->lock_ctx);
+        }
+        device_hwctx->lock   = NULL;
+        device_hwctx->unlock = NULL;
     }
 }
 

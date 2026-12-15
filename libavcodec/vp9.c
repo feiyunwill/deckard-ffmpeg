@@ -1612,8 +1612,7 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     int size = pkt->size;
     VP9Context *s = avctx->priv_data;
     int ret, i, j, ref;
-    CodedBitstreamUnit *unit;
-    VP9RawFrame *rf;
+    int use_cbs = 0;
 
     int retain_segmap_ref = s->s.frames[REF_FRAME_SEGMAP].segmentation_map &&
                             (!s->s.h.segmentation.enabled || !s->s.h.segmentation.update_map);
@@ -1622,36 +1621,22 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 
     vp9_warn_unsupported_webm_alpha(avctx, pkt);
 
-    ret = ff_cbs_read_packet(s->cbc, &s->current_frag, pkt);
-    if (ret < 0) {
-        ff_cbs_fragment_reset(&s->current_frag);
-        av_log(avctx, AV_LOG_ERROR, "Failed to read frame header.\n");
-        return ret;
-    }
-
-    unit = &s->current_frag.units[0];
-    rf = unit->content;
-
-    av_refstruct_replace(&s->header_ref, unit->content_ref);
-    s->frame_header = &rf->header;
-
     if ((ret = decode_frame_header(avctx, data, size, &ref)) < 0) {
-        ff_cbs_fragment_reset(&s->current_frag);
         return ret;
     } else if (ret == 0) {
         if (!s->s.refs[ref].f) {
             av_log(avctx, AV_LOG_ERROR, "Requested reference %d not available\n", ref);
-            ff_cbs_fragment_reset(&s->current_frag);
             return AVERROR_INVALIDDATA;
         }
         for (int i = 0; i < 8; i++)
             ff_progress_frame_replace(&s->next_refs[i], &s->s.refs[i]);
         ff_thread_finish_setup(avctx);
-        ff_progress_frame_await(&s->s.refs[ref], INT_MAX);
-        ff_cbs_fragment_reset(&s->current_frag);
 
-        if (avctx->skip_frame >= AVDISCARD_ALL)
+        /* show_existing_frame never modifies refs or entropy state; skip await & output on NONREF+ discard */
+        if (avctx->skip_frame >= AVDISCARD_NONREF)
             return pkt->size;
+
+        ff_progress_frame_await(&s->s.refs[ref], INT_MAX);
 
         if ((ret = av_frame_ref(frame, s->s.refs[ref].f)) < 0)
             return ret;
@@ -1666,9 +1651,29 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     }
     if (avctx->skip_frame >= AVDISCARD_ALL) {
         ff_thread_finish_setup(avctx);
-        ff_cbs_fragment_reset(&s->current_frag);
         return pkt->size;
     }
+
+    /* CBS VP9 header parsing is only consumed by Vulkan hwaccel; skip on SW/D3D11VA/DXVA2/VAAPI/VT */
+    if (avctx->hwaccel && avctx->hwaccel->pix_fmt == AV_PIX_FMT_VULKAN) {
+        CodedBitstreamUnit *unit;
+        VP9RawFrame *rf;
+
+        if (!s->cbc && (ret = ff_cbs_init(&s->cbc, AV_CODEC_ID_VP9, avctx)) < 0)
+            return ret;
+        ret = ff_cbs_read_packet(s->cbc, &s->current_frag, pkt);
+        if (ret < 0) {
+            ff_cbs_fragment_reset(&s->current_frag);
+            av_log(avctx, AV_LOG_ERROR, "Failed to read frame header.\n");
+            return ret;
+        }
+        unit = &s->current_frag.units[0];
+        rf = unit->content;
+        av_refstruct_replace(&s->header_ref, unit->content_ref);
+        s->frame_header = &rf->header;
+        use_cbs = 1;
+    }
+
     data += ret;
     size -= ret;
 
@@ -1679,12 +1684,18 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     vp9_frame_replace(&s->s.frames[REF_FRAME_MVPAIR], src);
     vp9_frame_unref(&s->s.frames[CUR_FRAME]);
     if ((ret = vp9_frame_alloc(avctx, &s->s.frames[CUR_FRAME])) < 0) {
-        ff_cbs_fragment_reset(&s->current_frag);
+        if (use_cbs)
+            ff_cbs_fragment_reset(&s->current_frag);
         return ret;
     }
 
-    s->s.frames[CUR_FRAME].header_ref = av_refstruct_ref(s->header_ref);
-    s->s.frames[CUR_FRAME].frame_header = s->frame_header;
+    if (use_cbs) {
+        s->s.frames[CUR_FRAME].header_ref = av_refstruct_ref(s->header_ref);
+        s->s.frames[CUR_FRAME].frame_header = s->frame_header;
+    } else {
+        s->s.frames[CUR_FRAME].header_ref = NULL;
+        s->s.frames[CUR_FRAME].frame_header = NULL;
+    }
 
     f = s->s.frames[CUR_FRAME].tf.f;
     if (s->s.h.keyframe)
@@ -1857,7 +1868,8 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     }
 
 finish:
-    ff_cbs_fragment_reset(&s->current_frag);
+    if (use_cbs)
+        ff_cbs_fragment_reset(&s->current_frag);
 
     ff_progress_frame_report(&s->s.frames[CUR_FRAME].tf, INT_MAX);
     // ref frame setup
@@ -1872,7 +1884,8 @@ finish:
 
     return pkt->size;
 fail:
-    ff_cbs_fragment_reset(&s->current_frag);
+    if (use_cbs)
+        ff_cbs_fragment_reset(&s->current_frag);
     ff_progress_frame_report(&s->s.frames[CUR_FRAME].tf, INT_MAX);
     return ret;
 }
@@ -1891,8 +1904,10 @@ static av_cold void vp9_decode_flush(AVCodecContext *avctx)
         vp9_frame_unref(&s->s.ref_frames[i]);
     }
 
-    ff_cbs_fragment_reset(&s->current_frag);
-    ff_cbs_flush(s->cbc);
+    if (s->cbc) {
+        ff_cbs_fragment_reset(&s->current_frag);
+        ff_cbs_flush(s->cbc);
+    }
 
     if (FF_HW_HAS_CB(avctx, flush))
         FF_HW_SIMPLE_CALL(avctx, flush);
@@ -1901,18 +1916,13 @@ static av_cold void vp9_decode_flush(AVCodecContext *avctx)
 static av_cold int vp9_decode_init(AVCodecContext *avctx)
 {
     VP9Context *s = avctx->priv_data;
-    int ret;
 
     s->last_bpp = 0;
     s->s.h.filter.sharpness = -1;
 
-    ret = ff_cbs_init(&s->cbc, AV_CODEC_ID_VP9, avctx);
-    if (ret < 0)
-        return ret;
-
 #if HAVE_THREADS
     if (avctx->active_thread_type & FF_THREAD_SLICE) {
-        ret = ff_pthread_init(s, vp9_context_offsets);
+        int ret = ff_pthread_init(s, vp9_context_offsets);
         if (ret < 0)
             return ret;
     }
@@ -1938,7 +1948,14 @@ static int vp9_decode_update_thread_context(AVCodecContext *dst, const AVCodecCo
         vp9_frame_replace(&s->s.ref_frames[i], &ssrc->s.ref_frames[i]);
 
     s->frame_header = ssrc->frame_header;
-    memcpy(s->cbc->priv_data, ssrc->cbc->priv_data, sizeof(CodedBitstreamVP9Context));
+    if (ssrc->cbc) {
+        if (!s->cbc) {
+            int ret = ff_cbs_init(&s->cbc, AV_CODEC_ID_VP9, dst);
+            if (ret < 0)
+                return ret;
+        }
+        memcpy(s->cbc->priv_data, ssrc->cbc->priv_data, sizeof(CodedBitstreamVP9Context));
+    }
 
     s->s.h.invisible = ssrc->s.h.invisible;
     s->s.h.keyframe = ssrc->s.h.keyframe;
