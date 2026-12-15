@@ -33,6 +33,7 @@ DEFINE_OFFSET_ARRAY(ThreadProgress, thread_progress, init,
 av_cold int ff_thread_progress_init(ThreadProgress *pro, int init_mode)
 {
     atomic_init(&pro->progress, init_mode ? -1 : INT_MAX);
+    atomic_init(&pro->min_awaited, INT_MAX);
 #if HAVE_THREADS
     if (init_mode)
         return ff_pthread_init(pro, thread_progress_offsets);
@@ -52,12 +53,28 @@ av_cold void ff_thread_progress_destroy(ThreadProgress *pro)
 
 void ff_thread_progress_report(ThreadProgress *pro, int n)
 {
-    if (atomic_load_explicit(&pro->progress, memory_order_relaxed) >= n)
+    int cur = atomic_load_explicit(&pro->progress, memory_order_relaxed);
+    if (cur >= n)
+        return;
+
+    while (cur < n) {
+        if (atomic_compare_exchange_weak_explicit(&pro->progress, &cur, n,
+                                                  memory_order_release,
+                                                  memory_order_relaxed))
+            break;
+    }
+    if (cur >= n)
+        return;
+
+    atomic_thread_fence(memory_order_seq_cst);
+    if (n < atomic_load_explicit(&pro->min_awaited, memory_order_relaxed))
         return;
 
     ff_mutex_lock(&pro->progress_mutex);
-    atomic_store_explicit(&pro->progress, n, memory_order_release);
-    ff_cond_broadcast(&pro->progress_cond);
+    if (n >= atomic_load_explicit(&pro->min_awaited, memory_order_relaxed)) {
+        atomic_store_explicit(&pro->min_awaited, INT_MAX, memory_order_relaxed);
+        ff_cond_broadcast(&pro->progress_cond);
+    }
     ff_mutex_unlock(&pro->progress_mutex);
 }
 
@@ -72,7 +89,15 @@ void ff_thread_progress_await(const ThreadProgress *pro_c, int n)
         return;
 
     ff_mutex_lock(&pro->progress_mutex);
-    while (atomic_load_explicit(&pro->progress, memory_order_relaxed) < n)
+    while (atomic_load_explicit(&pro->progress, memory_order_acquire) < n) {
+        int cur_min = atomic_load_explicit(&pro->min_awaited, memory_order_relaxed);
+        if (n < cur_min)
+            atomic_store_explicit(&pro->min_awaited, n, memory_order_seq_cst);
+        else
+            atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_explicit(&pro->progress, memory_order_acquire) >= n)
+            break;
         ff_cond_wait(&pro->progress_cond, &pro->progress_mutex);
+    }
     ff_mutex_unlock(&pro->progress_mutex);
 }

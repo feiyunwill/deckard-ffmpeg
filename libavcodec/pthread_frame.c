@@ -112,6 +112,8 @@ typedef struct PerThreadContext {
     int hwaccel_threadsafe;
 
     atomic_int debug_threads;       ///< Set if the FF_DEBUG_THREADS option is set.
+    atomic_int progress_waiters;    ///< Number of threads waiting on progress_cond.
+    uint8_t    pad[64];
 } PerThreadContext;
 
 /**
@@ -643,11 +645,14 @@ void ff_thread_report_progress(ThreadFrame *f, int n, int field)
         av_log(f->owner[field], AV_LOG_DEBUG,
                "%p finished %d field %d\n", progress, n, field);
 
-    pthread_mutex_lock(&p->progress_mutex);
-
     atomic_store_explicit(&progress[field], n, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&p->progress_waiters, memory_order_relaxed) == 0)
+        return;
 
-    pthread_cond_broadcast(&p->progress_cond);
+    pthread_mutex_lock(&p->progress_mutex);
+    if (atomic_load_explicit(&p->progress_waiters, memory_order_relaxed) > 0)
+        pthread_cond_broadcast(&p->progress_cond);
     pthread_mutex_unlock(&p->progress_mutex);
 }
 
@@ -667,8 +672,10 @@ void ff_thread_await_progress(const ThreadFrame *f, int n, int field)
                "thread awaiting %d field %d from %p\n", n, field, progress);
 
     pthread_mutex_lock(&p->progress_mutex);
-    while (atomic_load_explicit(&progress[field], memory_order_relaxed) < n)
+    atomic_fetch_add_explicit(&p->progress_waiters, 1, memory_order_seq_cst);
+    while (atomic_load_explicit(&progress[field], memory_order_acquire) < n)
         pthread_cond_wait(&p->progress_cond, &p->progress_mutex);
+    atomic_fetch_sub_explicit(&p->progress_waiters, 1, memory_order_relaxed);
     pthread_mutex_unlock(&p->progress_mutex);
 }
 

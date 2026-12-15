@@ -42,9 +42,11 @@
  */
 typedef struct ThreadProgress {
     atomic_int progress;
+    atomic_int min_awaited;
     unsigned   init;
     AVMutex progress_mutex;
     AVCond  progress_cond;
+    uint8_t pad[32];
 } ThreadProgress;
 
 /**
@@ -72,6 +74,7 @@ void ff_thread_progress_destroy(ThreadProgress *pro);
 static inline void ff_thread_progress_reset(ThreadProgress *pro)
 {
     atomic_init(&pro->progress, pro->init ? -1 : INT_MAX);
+    atomic_init(&pro->min_awaited, INT_MAX);
 }
 
 /**
