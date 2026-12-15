@@ -4,7 +4,7 @@
 
 **A performance-engineered, strictly LGPL-2.1+, drop-in ABI-compatible fork of upstream FFmpeg `release/9.1`** — built for [Deckard Player](https://deckardplayer.com/ffmpeg/) and published openly for the community.
 
-- **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/ (Daily Progress Log: https://deckardplayer.com/ffmpeg/progress/)
+- **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/ (Daily Progress Log: https://deckardplayer.com/ffmpeg/?tab=progress)
 - **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p4) (30 atomic optimization commits on top of upstream `release/9.1` `0cad0744d7`)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
 - **Complete Research Catalog (28 Findings, Killed Hypotheses & Roadmap):** [`RESEARCH.md`](RESEARCH.md)
