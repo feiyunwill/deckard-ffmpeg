@@ -5,13 +5,13 @@
 **A performance-engineered, strictly LGPL-2.1+, drop-in ABI-compatible fork of upstream FFmpeg `release/9.1`** — built for [Deckard Player](https://deckardplayer.com/ffmpeg/) and published openly for the community.
 
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/
-- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p2.4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.4) (clean patch series on top of upstream `release/9.1` `0cad0744d7`)
+- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p3) (25+ atomic optimization commits on top of upstream `release/9.1` `0cad0744d7`)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
 - **Real-Footage Public Repro Suite (zero synthetic files, zero private media):** [`bench/run_public_bench.ps1`](bench/run_public_bench.ps1) (Win64) · [`bench/run_public_bench.sh`](bench/run_public_bench.sh) (Linux/macOS) · [`bench/README.md`](bench/README.md)
 - **Standalone Upstreamable Bug-Fix Patch (`ff_yuv2nv{12,21}cX_avx2`):** [`patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch`](patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch)
 - **Full Diff vs Upstream FFmpeg 9.1:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
 
-> **Platform scope:** All demux (`mov`, `matroska`, `demux`, `avio`), `libdav1d` dynamic `skip_frame`, and `libavutil` (`slicethread`, FIFO `buffer`) optimizations are portable C and CI-verified on **Linux x86_64**, **macOS Apple Silicon (ARM64)**, and **Windows x64**. The AVX2/BMI2 SIMD kernels (`prores`, `swscale`) and `d3d11va` patches target x86_64/Win64 today, with dedicated Apple Silicon NEON `swscale` + VideoToolbox and D3D12VA/Vulkan Video optimizations planned for Phase 3.
+> **Platform scope:** All demux (`mov`, `matroska`, `file`, `demux`, `avio`), HEVC/H.264 CABAC & threading (`hevc/cabac`, `threadprogress`, `pthread_frame`), `libdav1d` dynamic `skip_frame` + lazy `dav1d_apply_grain()`, and `libavutil` (`slicethread`, FIFO `buffer`) optimizations are portable C and CI-verified on **Linux x86_64**, **macOS Apple Silicon (ARM64)**, and **Windows x64**. The AVX2/BMI2 SIMD kernels (`prores`, `swscale`) and `d3d11va` patches target x86_64/Win64 today, with dedicated Apple Silicon NEON `swscale` + VideoToolbox optimizations planned next.
 
 ---
 
@@ -21,27 +21,29 @@ Upstream FFmpeg is designed to cover every codec and container ever created, but
 
 `deckard-ffmpeg` targets those exact hot paths while staying **100% drop-in ABI-compatible**, **bit-exact**, **strictly LGPL-2.1+** (`--disable-gpl`), and **safe on pre-AVX2 CPUs** (all new AVX2/BMI2 kernels use runtime CPUID dispatch with zero global `/arch:AVX2`):
 
-1. **Instant Cold Open & Large-Container Demux (`libavformat`)**
-   - Eliminates redundant probe stalls (`FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM` for `h264dec`; skips `first_dts` wait on pre-indexed exact-BPS PCM tracks).
-   - Bulk-buffers MP4 index boxes (`stco`/`co64`/`stsc`/`stts`/`ctts`), byteswaps 32-bit `stsz` directly, eliminates per-sample `realloc`s, double-buffering, and trace-call storms in `mov.c`, and uses O(1) sorted append in `ff_add_index_entry`.
-   - Adds a bounded direct EBML `Cues` scanner for multi-tens-of-GB Matroska files (`matroskadec.c`) and lazily armed pooled large heap-backed packet buffers (`avio.c`, `utils.c`, zero setup cost on 1-packet open probes).
-2. **2x Faster Long-GOP 4K AV1 Seeking + `dav1d` Scan Optimization (`libavcodec` + `patches/dav1d`)**
-   - Honors dynamic per-seek `AVCodecContext.skip_frame` (`AVDISCARD_NONREF..ALL`) in `libdav1d` via sequence-header tracking and OBU uncompressed-header filtering (`refresh_frame_flags`), dropping decoded frames per ~6.8 s long-GOP 4K AV1 exact seek from **`164` to `6`** while keeping every reference slot 100% bit-exact.
-   - Fixes a `libdav1d` stall where skipping a packet previously called `dav1d_get_picture()` without `dav1d_send_data()`, accidentally triggering `dav1d`'s internal drain on every skipped non-reference frame.
-   - Ships an optional BSD-2-Clause `dav1d` patch (`patches/dav1d/0001-packed-2d-scan-descriptors.patch`) precomputing packed 16-bit 2D coefficient scan descriptors.
-3. **8K ProRes 422 / 4444 10-bit & 12-bit SIMD & Threading (`libavcodec` + `libavutil`)**
-   - Runtime-dispatched AVX2 dual-block **10-bit** (`ff_prores_idct_put2_10_avx2`) and **12-bit** (`ff_prores_idct_put2_12_avx2`) IDCTs processing two 8x8 blocks simultaneously across YMM registers.
-   - Fused AC Rice/Exp-Golomb lookup tables, register-cached bitstream state, and a runtime-dispatched **BMI2 dual-stream AC decoder** (`proresdec.c`).
-   - 64-byte cache-line separated, two-phase batched slice-thread dispatch in `libavutil/slicethread.c`.
-4. **Up to 5.4x Faster 4K 10/12-bit `libswscale` (9/9 Sweep vs BtbN GCC 16.2.0) + Upstream NV12 Bug Fix (`libswscale/x86`)**
-   - New runtime-dispatched AVX2 kernels for 10/12-bit `yuv2rgb` (full-chroma and fused 16-px/iter pure-AVX2 half-chroma `ff_yuv2{bgrx,rgbx,xbgr,xrgb}32_half_X_avx2` beating GCC's GNU inline MMXEXT by `1.20x` with zero inline asm), planar-to-`P010LE` conversion, gather-free 10/12-bit 4-tap/8-tap horizontal scaling (`ff_hscale{10,12}to15_{4,8}_avx2`), a verified contiguous 2:1 `[1,3,3,1]/8` streaming bilinear downscaler (`ff_hscale10to15_4_half_avx2`), and 16-wide full-YMM vertical luma scaling (`ff_yuv2planeX_8_avx2`).
-   - **Fixes an upstream FFmpeg 8.1/9.1 correctness & memory-safety bug** in `ff_yuv2nv{12,21}cX_avx2` (wrong interleaved UV dither ordering causing up to `158` UV pixel diffs even under `SWS_BITEXACT`, plus up to `14`-byte row overruns on non-mod-8 chroma widths) and upgrades it to a **16-wide full-YMM AVX2 kernel** (`1.72x` faster end-to-end on 4K 10-bit -> 1080p NV12 while completely bug-free).
-5. **Low-Latency Hardware Scrubbing (`libavutil` + `d3d11va`)**
+1. **Instant Cold Open, Large-Container Demux & Lock-Free Local I/O (`libavformat`)**
+   - Eliminates redundant probe stalls (`FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM` for `h264dec`, `libdav1d`, `vp9`, and `dnxhd` — `9.3x` faster DNxHR MOV open, `18.6x–30.3x` faster H.264 MP4 open; skips `first_dts` wait on pre-indexed exact-BPS PCM tracks).
+   - Bulk-buffers MP4 index boxes (`stco`/`co64`/`stsc`/`stts`/`ctts`), preserves compact RLE `tts_data` (avoiding 4+ MB flat expansion), uses O(1)/O(log N) `mov_seek_stream` (`stsc_first_sample[]` + `open_key_samples` binary search, `5x` faster `av_seek_frame` on 25+ GB MP4s), byteswaps 32-bit `stsz` directly, eliminates per-sample `realloc`s/double-buffering/trace storms in `mov.c`, and uses O(1) sorted append in `ff_add_index_entry`.
+   - Matroska overhaul (`matroskadec.c`): bounded direct EBML `Cues` scanner, inline 1-byte EBML track-number fast path (skipping 240B stack `FFIOContext` `memset`), direct single-frame packet delivery bypassing `matroska->queue` `malloc`/`free`, header-peek `SimpleBlock` fast-skip for discarded/pre-seek frames, and **O(log N) Cluster-synced binary search (`0x1F43B675` + `0xE7`)** for Cue-less, partial-Cue, and tail-end MKV/WebM seeks (`8.34x` E2E / `>40x` pure seek on Cue-less 140 MB 4K60 HEVC MKV).
+   - Local file I/O (`file.c`): cached `fstat()` size (0-syscall `AVSEEK_SIZE`), 0-syscall logical `file_seek()`, and 1-syscall lock-free Win32 `ReadFile(OVERLAPPED)` / POSIX `pread()` on read-only regular local files, plus lazily armed pooled large heap-backed packet buffers (`avio.c`, `utils.c`).
+2. **Faster 4K/8K AV1 Decoding & Seeking (`libavcodec` + `patches/dav1d`)**
+   - Honors dynamic per-seek `AVCodecContext.skip_frame` (`AVDISCARD_NONREF..ALL`) in `libdav1d` via sequence-header tracking and OBU uncompressed-header filtering (`refresh_frame_flags`), dropping decoded frames per ~6.8 s long-GOP 4K AV1 exact seek from **`164` to `6`** while keeping every reference slot 100% bit-exact, and avoids accidental `dav1d` drain on skipped packets.
+   - Applies display-only AV1 film-grain synthesis lazily via public `dav1d_apply_grain()` only on non-discarded frames (portable across Windows/Linux/macOS with zero `dav1d` ABI changes).
+   - Ships two clean BSD-2-Clause `dav1d` patches (`patches/dav1d/0001-packed-2d-scan-descriptors.patch` and `0002-inline-msac-bool-equi.patch` inlining 10-op scalar `dav1d_msac_decode_bool_equi_inline` + register-cached `bools`), pushing single-threaded 4K60 AV1 SW (`35.88` vs `34.53 fps`) and multi-threaded 8K60 AV1 SW (`100.3` vs `88.5 fps`, `+13.3%`, `1.72x` exact seek) past BtbN GCC 16.2.0.
+3. **4K/8K 10-bit HEVC SW & Concurrency Overhaul (`libavcodec` + `libavutil`)**
+   - Exact 0-error 1 KB `hevc_cabac_inv_range[256]` reciprocal LUT replacing 64-bit `DIV` (`x / r`, `x % r`) in `hevc/cabac.c`, O(1) NALFF non-ref skip (`H2645_FLAG_SKIP_NONREF`) in `h2645_parse.c`, deferred per-frame `memset`s past `ff_thread_finish_setup()`, and full SW array / `tab_mvf_pool` bypass under active `hwaccel` (`-130 to -800 MB` RAM on 4K/8K HW HEVC).
+   - Waiter-aware Dekker-fenced `ThreadProgress` (`min_awaited`) & `pthread_frame` (`progress_waiters`) eliminating zero-waiter lock/broadcast storms, plus 64B cache-line padded **Guided Self-Scheduling (GSS) + adaptive spin-wake barrier** in `libavutil/slicethread.c` — beating official BtbN GCC 16.2.0 (even with GCC's GNU inline CABAC asm!) on **both 4K60 HEVC 10-bit SW (`156.39` vs `143.78 fps`, `+8.8%`) and 8K60 HEVC 10-bit SW (`38.47` vs `37.98 fps`, exact seek `526.0` vs `571.8 ms`)**.
+4. **8K ProRes 422 / 4444 10-bit & 12-bit SIMD (`libavcodec`)**
+   - Runtime-dispatched AVX2 dual-block horizontal IDCT (`ff_prores_idct_put2h_{10,12}_avx2`) with 2 contiguous 8-row strips and **in-place consume-and-zero** over persistent 8 KB/thread L1D-hot scratch (eliminating `12.2 MB/frame` of `memset` on 8K 4444 and killing `__chkstk` stack probes), paired with fused AC Rice/Exp-Golomb LUTs and a runtime-dispatched **BMI2 dual-stream AC decoder** — delivering **`119.3 fps`** on 8K ProRes 422 HQ (`+62.1%` vs BtbN) and **`86.7 fps`** on 8K ProRes 4444 12-bit (`+57.4%` vs BtbN).
+5. **Up to `5.45x` Faster 4K 10/12-bit `libswscale` (9/9 Sweep vs BtbN GCC 16.2.0) + Upstream NV12 Bug Fix (`libswscale/x86`)**
+   - New runtime-dispatched AVX2 kernels for 10/12-bit `yuv2rgb` (full-chroma and fused 16-px/iter pure-AVX2 half-chroma `ff_yuv2{bgrx,rgbx,xbgr,xrgb}32_half_X_avx2`), planar-to-`P010LE` conversion, **`P010LE`/`P012LE`/`P016LE` AVX2 input readers** (`2.12x` E2E on 4K `P010LE -> 1080p BGRA`), streaming 1:1 identity (`32 px/iter`), 2:1 bicubic/Lanczos (`8`/`12`-tap), 1:2 period-2 chroma upsample, and general arbitrary-tap `X4` AVX2 `hscale` (killing SSSE3 fallback — **`4K 10b -> 1080p BGRA Lanczos` hits `5.91 ms` / `169.3 fps` = `5.45x` vs BtbN!**), 16-wide full-YMM `ff_yuv2planeX_8_avx2`, and **multi-threaded full-frame `sws_scale()` dispatch**.
+   - **Fixes an upstream FFmpeg 8.1/9.1 correctness & memory-safety bug** in `ff_yuv2nv{12,21}cX_avx2` (wrong interleaved UV dither ordering causing up to `290,059` UV pixel diffs even under `SWS_BITEXACT`, plus up to `14`-byte row overruns on non-mod-8 chroma widths) and upgrades it to a **16-wide full-YMM AVX2 kernel** (`1.85x` faster end-to-end on 4K 10-bit -> 1080p NV12 while completely bug-free: **`40/40` parity PASS vs `29/40` on BtbN**).
+6. **Low-Latency Hardware Scrubbing (`libavutil` + `d3d11va`)**
    - Switches hardware frame pools (`av_buffer_pool`) to **FIFO rotation**, preventing LIFO GPU fence stalls when reusing freshly submitted D3D11VA textures.
    - Preserves `h264dec` context/tables/pools across `avcodec_flush_buffers` when geometry is unchanged and skips unused software MB/ER/refstruct setup under active hwaccel.
    - Replaces coarse Win32 `av_usleep(2000)` (~15.6 ms timer quantum) on D3D11VA `DecoderBeginFrame` `E_PENDING` with an adaptive `SwitchToThread()` -> `150 us` -> `500 us` high-resolution waitable timer, and fixes an unlock leak on staging allocation failure.
-6. **Smaller, Hardened, Reproducible Windows x64 LGPL Builds (`scripts/build_win64_msvc.ps1`)**
-   - Native MSVC `--enable-lto` (`/GL` + `/LTCG`) plus cinema-trained per-DLL PGO (`/USEPROFILE:PGD=...,AGGRESSIVE`), paired with `dav1d` and `zlib-ng`.
+7. **Smaller, Hardened, Reproducible Windows x64 LGPL Builds (`scripts/build_win64_msvc.ps1`)**
+   - Native MSVC `--enable-lto` (`/GL` + `/LTCG`) plus real-footage-trained per-DLL PGO (`/USEPROFILE:PGD=...,AGGRESSIVE`), paired with `dav1d` and `zlib-ng` — **`10.52 MiB`** total 6-DLL footprint (**`-8.9%`** smaller than stock MSVC 9.1!).
    - Deterministic PE output (`/Brepro`), ASLR/High-Entropy VA/DEP hardening, neutral `/pathmap`, and **zero local filesystem path or `.pdb` leaks**.
 
 ---
@@ -68,19 +70,20 @@ Measured via interleaved 5-run uncontended benchmarks (`bench_ffmpeg` with displ
 
 *\*On 4K HEVC MKV backward scrubbing, upstream FFmpeg 8.1 lacked commit `2df6dab386` (draining `HEVCContext::output_fifo` on flush) and emitted 6 stale pre-flush frames from `+1.5..1.7 s` ahead in `0.25 ms`; `bench_ffmpeg` discards pre-flush ghost frames so all three builds are timed on the actual requested frame.*
 
-### 4K 10/12-bit `libswscale` (Single-Threaded, 9/9 Faster vs FFmpeg 8.1, Stock MSVC 9.1, AND Official BtbN GCC 16.2.0)
+### 4K 10/12-bit `libswscale` (Single-Threaded, 9/9 Sweep vs FFmpeg 8.1, Stock MSVC 9.1, AND Official BtbN GCC 16.2.0)
 
-| Conversion Path | FFmpeg 8.1 | FFmpeg 9.1 (MSVC) | BtbN GCC 16.2.0 (`9.1`) | `deckard-9.1-p2.4` | Speedup (vs BtbN / vs MSVC 9.1) |
+| Conversion Path | FFmpeg 8.1 | FFmpeg 9.1 (MSVC) | BtbN GCC 16.2.0 (`9.1`) | `deckard-9.1-p3` | Speedup (vs BtbN / vs MSVC 9.1) |
 |---|---:|---:|---:|---:|---:|
-| `1080p YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `54.25 ms` | `51.92 ms` | `34.29 ms` | **`10.21 ms`** (**`97.9 fps`**) | **`3.36x`** / **`5.08x`** |
-| `4K YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `54.29 ms` | `55.04 ms` | `35.04 ms` | **`13.49 ms`** (**`74.1 fps`**) | **`2.60x`** / **`4.08x`** |
-| `4K YUV420P10LE -> 1080p BGRA` (full-chroma bicubic) | `26.39 ms` | `27.11 ms` | `25.68 ms` | **`6.94 ms`** (**`144.2 fps`**) | **`3.70x`** / **`3.91x`** |
-| `4K YUV444P12LE -> 1080p BGRA` (full-chroma bicubic) | `39.63 ms` | `39.57 ms` | `37.01 ms` | **`11.41 ms`** (**`87.6 fps`**) | **`3.24x`** / **`3.47x`** |
-| `4K YUV420P10LE -> 1080p BGRA` (full-chroma Lanczos) | `32.44 ms` | `33.70 ms` | `31.72 ms` | **`9.82 ms`** (**`101.8 fps`**) | **`3.23x`** / **`3.43x`** |
-| `4K YUV422P10LE -> 1080p P010LE` (bicubic) | `26.86 ms` | `26.88 ms` | `24.84 ms` | **`8.02 ms`** (**`124.6 fps`**) | **`3.10x`** / **`3.35x`** |
-| `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic) | `15.52 ms` | `15.46 ms` | `7.61 ms` | **`6.36 ms`** (**`157.1 fps`**) | **`1.20x`** / **`2.43x`** |
-| `4K YUV420P10LE -> 4K P010LE` (unscaled) | `7.78 ms` | `7.86 ms` | `4.47 ms` | **`3.34 ms`** (**`299.3 fps`**) | **`1.34x`** / **`2.35x`** |
-| `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(corrupt + OOB)* | `5.10 ms` *(290k diffs!)* | `5.31 ms` *(290k diffs!)* | **`3.08 ms`** (**`324.4 fps`, `0` diffs, `0` OOB**) | **`1.72x`** / **`1.65x`** + bug fixed |
+| `4K YUV420P10LE -> 1080p BGRA` (full-chroma Lanczos) | `32.44 ms` | `33.70 ms` | `32.19 ms` | **`5.91 ms`** (**`169.3 fps`**) | **`5.45x`** / **`5.70x`** |
+| `4K YUV420P10LE -> 1080p BGRA` (full-chroma bicubic) | `26.39 ms` | `27.11 ms` | `25.99 ms` | **`5.43 ms`** (**`184.3 fps`**) | **`4.79x`** / **`4.99x`** |
+| `4K YUV444P12LE -> 1080p BGRA` (full-chroma bicubic) | `39.63 ms` | `39.57 ms` | `37.32 ms` | **`9.15 ms`** (**`109.3 fps`**) | **`4.08x`** / **`4.32x`** |
+| `4K YUV422P10LE -> 1080p P010LE` (bicubic) | `26.86 ms` | `26.88 ms` | `24.77 ms` | **`6.28 ms`** (**`159.2 fps`**) | **`3.94x`** / **`4.28x`** |
+| `1080p YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `54.25 ms` | `51.92 ms` | `34.88 ms` | **`10.32 ms`** (**`96.9 fps`**) | **`3.38x`** / **`5.03x`** |
+| `4K YUV420P10LE -> 4K BGRA` (full-chroma bilinear) | `54.29 ms` | `55.04 ms` | `35.03 ms` | **`11.31 ms`** (**`88.4 fps`**) | **`3.10x`** / **`4.87x`** |
+| `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(corrupt + OOB)* | `5.10 ms` *(290k diffs!)* | `5.71 ms` *(290k diffs!)* | **`3.08 ms`** (**`324.8 fps`, `0` diffs, `0` OOB**) | **`1.85x`** / **`1.66x`** + bug fixed |
+| `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic) | `15.52 ms` | `15.46 ms` | `7.67 ms` | **`5.37 ms`** (**`186.1 fps`**) | **`1.43x`** / **`2.88x`** |
+| `4K YUV420P10LE -> 4K P010LE` (unscaled) | `7.78 ms` | `7.86 ms` | `4.38 ms` | **`3.40 ms`** (**`294.3 fps`**) | **`1.29x`** / **`2.31x`** |
+| Real-Frame `4K P010LE -> 1080p BGRA` (bicubic E2E) | — | — | `30.70 ms` | **`14.46 ms`** (`0` diffs) | **`2.12x`** vs BtbN |
 
 ### Attribution: Patches vs Compiler/PGO (Head-to-Head vs Official BtbN GCC 16.2.0 FFmpeg 9.1)
 
@@ -101,27 +104,28 @@ To separate our C/AVX2/BMI2 code optimizations from MSVC LTO+PGO — and to benc
 
 **Result:** **9 / 9 `libswscale` sweep** and **100% win rate across all demux, AV1 seek, ProRes, and 10/12-bit scaling benchmarks** against official BtbN GCC 16.2.0 FFmpeg 9.1, Stock MSVC 9.1, and FFmpeg 8.1 — with zero regressions and zero asterisks.
 
-### 100% Publicly Reproducible Multi-Codec Real-Footage Corpus (Zero Synthetic Files)
+### 100% Publicly Reproducible Multi-Codec Real-Footage Corpus (`deckard-9.1-p3`, Zero Synthetic Files)
 
-Anyone can reproduce these exact numbers on the exact same legally public, SHA-256-verified footage from **`repo.jellyfin.org/test-videos/`** (1080p/4K/8K 60 fps SDR & HDR10), **Wikimedia Commons** (*Big Buck Bunny* 1080p60 VP9 WebM), and **`fate-suite.ffmpeg.org`** (DNxHR 12-bit) via `bench/run_public_bench.ps1 -DownloadBtbN -Include8K` (all 13/13 clips verified **3-way bit-exact FNV-64 pixel hash match** across BtbN GCC 16.2.0, Stock MSVC 9.1, and `deckard-9.1-p2.4`):
+Anyone can reproduce these exact numbers on the exact same legally public, SHA-256-verified footage from **`repo.jellyfin.org/test-videos/`** (1080p/4K/8K 60 fps SDR & HDR10), **Wikimedia Commons** (*Big Buck Bunny* 1080p60 VP9 WebM), and **`fate-suite.ffmpeg.org`** (DNxHR 12-bit) via `bench/run_public_bench.ps1 -DownloadBtbN -Include8K` (all **14/14** clips verified **bit-exact FNV-64 pixel hash match** against official BtbN GCC 16.2.0 `9.1`):
 
-| Public Real Clip (`7` Codecs · `1080p` / `4K` / `8K` · `MP4`/`MKV`/`WebM`/`MOV`) | Metric | BtbN GCC 16.2.0 (`9.1`) | Stock MSVC (`9.1`) | `deckard-9.1-p2.4` | Speedup vs BtbN |
-|---|---|---:|---:|---:|---:|
-| `1080p60 H.264` MP4 (10M, `sha=8046bfa7`) | Cold Open / KF / Seq | `11.32` / `3.17 ms` / `804.2 fps` | `14.79` / `2.78 ms` / `805.6 fps` | **`1.40`** / **`1.82 ms`** / **`814.9 fps`** | **`8.09x`** Open / **`1.74x`** KF |
-| `4K60 H.264` MP4 (40M, `sha=24751129`) | Cold Open / KF / Exact | `24.70` / `7.54` / `48.03 ms` | `26.48` / `7.47` / `47.97 ms` | **`1.34`** / **`5.22`** / **`45.72 ms`** | **`18.4x`** Open / **`1.44x`** KF |
-| `1080p60 AV1 10-bit` MP4 (10M, SW, `sha=f4acf3be`) | Exact / Back / Seq | `429.3` / `459.2 ms` / `468.1 fps` | `423.1` / `439.4 ms` / `436.8 fps` | **`294.5`** / **`299.1 ms`** / **`511.2 fps`** | **`1.46x`** Exact / **`+9.2%`** Seq |
-| `4K60 AV1 10-bit HDR10` MP4 (40M, SW, `sha=b103cb6d`) | KF / Exact / Back / Seq | `31.7` / `1257.1` / `1037.5 ms` / `204.3 fps` | `23.9` / `1071.1` / `1015.9 ms` / `178.2 fps` | **`19.0`** / **`770.7`** / **`747.4 ms`** / **`208.5 fps`** | **`1.63x`** Exact / **`1.67x`** KF |
-| `4K60 AV1 10-bit HDR10` MKV (40M, SW remux) | Cold Open / KF / Exact | `0.49` / `23.89` / `1069.6 ms` | `0.50` / `24.88` / `1231.0 ms` | **`0.35`** / **`19.03`** / **`780.5 ms`** | **`1.37x`** Exact / **`1.40x`** Open |
-| `8K60 AV1 10-bit HDR10` MP4 (100M, SW, `sha=ae3cc22f`) | KF / Exact / Back Scrub | `37.33` / `2731.2` / `2202.8 ms` | `34.59` / `2479.5` / `2089.9 ms` | **`32.55`** / **`1480.8`** / **`1225.8 ms`** | **`1.84x`** Exact / **`1.80x`** Back |
-| `4K ProRes 422 HQ 10-bit` MOV (real 4K HDR10 src) | Sequential / Exact Seek | `288.4 fps` / `3.29 ms` | `286.5 fps` / `3.77 ms` | **`386.2 fps`** / **`2.58 ms`** | **`+33.9%`** Seq / **`1.28x`** Seek |
-| `8K ProRes 422 HQ 10-bit` MOV (real 8K HDR10 src) | Sequential / Exact Seek | `88.0 fps` / `10.79 ms` | `88.2 fps` / `11.14 ms` | **`117.8 fps`** / **`8.12 ms`** | **`+33.8%`** Seq / **`1.33x`** Seek |
-| `8K ProRes 4444 12-bit` MOV (real 8K HDR10 src) | Sequential / Exact Seek | `49.4 fps` / `21.68 ms` | `48.7 fps` / `22.60 ms` | **`73.3 fps`** / **`13.23 ms`** | **`+48.4%`** Seq / **`1.64x`** Seek |
-| `1080p60 VP9` WebM (*BBB* 10m34s, `sha=0f128af1`) | KF / Exact / Seq | `2.29` / `94.7 ms` / `976.6 fps` | `2.03` / `94.5 ms` / `987.0 fps` | **`1.99`** / **`95.4 ms`** / **`980.9 fps`** | Parity (`1.15x` KF, exact hash) |
-| `1080p60` & `4K60 HEVC 10-bit` MP4 (D3D11VA) | Sequential Decode | `764.1` / `230.5 fps` | `766.1` / `230.3 fps` | **`812.0`** / **`229.9 fps`** | GPU-bound parity (`+6.3%` 1080p) |
-| `8K60 HEVC 10-bit HDR10` MP4 (150M, CPU SW*) | Exact Seek / Sequential | `554.7 ms` / `36.1 fps` | `490.7 ms` / `33.6 fps` | **`489.7 ms`** / `35.6 fps` *(peak `39.9`)* | **`1.13x`** Seek / parity* |
-| `1080p DNxHR HQX 12-bit` MOV (`fate-suite`, `sha=8126766c`) | Exact Seek / Bit-Exact | `1.01 ms` (`0x012de430a5aad895`) | `0.58 ms` | **`0.58 ms`** (`0x012de430a5aad895`) | **`1.74x`** Seek / 3-way exact |
+| Public Real Clip (`7` Codecs · `1080p` / `4K` / `8K` · `MP4`/`MKV`/`WebM`/`MOV`) | Metric | BtbN GCC 16.2.0 (`9.1`) | `deckard-9.1-p3` | Speedup vs BtbN |
+|---|---|---:|---:|---:|
+| `1080p60 H.264` MP4 (10M, `sha=8046bfa7`) | Cold Open / Seq | `9.1 ms` / `800.8 fps` | **`1.3 ms`** / **`803.4 fps`** | **`7.00x`** Open |
+| `4K60 H.264` MP4 (40M, `sha=24751129`) | Cold Open / Exact / Seq | `24.2` / `48.0 ms` / `215.1 fps` | **`1.3`** / **`46.5 ms`** / **`215.9 fps`** | **`18.6x`** Open |
+| `1080p60 AV1 10-bit` MP4 (10M, SW, `sha=f4acf3be`) | Exact Seek / Seq | `438.7 ms` / `443.0 fps` | **`330.9 ms`** / **`476.2 fps`** | **`1.33x`** Exact / **`+7.5%`** Seq |
+| `4K60 AV1 10-bit HDR10` MP4 (40M, SW, `sha=b103cb6d`) | Exact Seek / 1T SW / MT | `1030.0 ms` / `34.53` / `198.5 fps` | **`736.5 ms`** / **`35.88`** / **`200.0 fps`** | **`1.40x`** Exact / **`+3.9%`** 1T |
+| `4K60 AV1 10-bit HDR10` MKV (40M, SW remux) | Cold Open / Exact / Seq | `0.6` / `1041.0 ms` / `205.1 fps` | **`0.3`** / **`745.2 ms`** / **`217.6 fps`** | **`2.00x`** Open / **`1.40x`** Exact / **`+6.1%`** Seq |
+| `8K60 AV1 10-bit HDR10` MP4 (100M, SW, `sha=ae3cc22f`) | Exact Seek / Seq | `2396.9 ms` / `88.5 fps` | **`1393.5 ms`** / **`100.3 fps`** | **`1.72x`** Exact / **`+13.3%`** Seq |
+| `4K60 HEVC 10-bit HDR10` MP4 (40M, CPU SW, `sha=da108da4`) | Exact Seek `p95` / Seq | `189.5 ms` / `143.8 fps` | **`156.5 ms`** / **`156.4 fps`** | **`+8.8%`** Seq / **`-17.4%`** `p95` |
+| `8K60 HEVC 10-bit HDR10` MP4 (150M, CPU SW, `sha=b2c33a72`) | Exact Seek / Seq | `571.8 ms` / `38.0 fps` (`33.5` MSVC) | **`526.0 ms`** / **`38.5 fps`** | **`1.09x`** Exact / **`+14.8%`** vs MSVC |
+| `4K ProRes 422 HQ 10-bit` MOV (real 4K HDR10 src) | Sequential / Exact Seek | `252.6 fps` / `3.4 ms` | **`365.9 fps`** / **`2.2 ms`** | **`+44.9%`** Seq / **`1.55x`** Seek |
+| `8K ProRes 422 HQ 10-bit` MOV (real 8K HDR10 src) | Sequential / Exact Seek | `73.6 fps` / `13.0 ms` | **`119.3 fps`** / **`8.4 ms`** | **`+62.1%`** Seq / **`1.55x`** Seek |
+| `8K ProRes 4444 12-bit` MOV (real 8K HDR10 src) | Sequential / Exact Seek | `55.1 fps` / `18.4 ms` | **`86.7 fps`** / **`11.9 ms`** | **`+57.4%`** Seq / **`1.55x`** Seek |
+| `1080p60 VP9` WebM (*BBB* 10m34s, `sha=0f128af1`) | Cold Open / Seq | `3.7 ms` / `938.2 fps` | **`1.3 ms`** / **`947.4 fps`** | **`2.85x`** Open / exact hash |
+| `1080p DNxHR HQX 12-bit` MOV (`fate-suite`, `sha=8126766c`) | Cold Open / Seq | `5.6 ms` / `1110.6 fps` | **`0.6 ms`** / **`1377.0 fps`** | **`9.33x`** Open / **`+24.0%`** Seq |
+| `Cue-less 4K60 HEVC` MKV (140.6 MB, `-ss 25 -c copy`) | O(log N) Cluster Seek | `120.9 ms` | **`14.5 ms`** | **`8.34x`** E2E (**`>40x`** pure seek) |
 
-*\*Transparency note on unpatched CPU-only HEVC software decode (`-hwaccel none`): single-threaded 4K 10-bit HEVC (`-threads 1`) is within 1% of BtbN GCC 16.2.0 (`26.2` vs `26.4 fps`), multi-threaded 4K60 SW HEVC hits `142.0` vs `145.0 fps` (and `137.0` vs `134.5 fps` on the No-PGO Release ZIP), and 8K60 SW HEVC exact seek beats BtbN (`489.7` vs `554.7 ms`). On hardware D3D11VA HEVC, GPU NVDEC is identical (`230 fps`). On high-entropy film-grain 8K ProRes masters (`5.8–6.9 Gbps`), Deckard's AC entropy + dual-block IDCT lead grows even further to **`2.27x–2.49x`** vs BtbN GCC 16.2.0 (`23.99` vs `10.57 fps` on 422 HQ, `17.72` vs `7.13 fps` on 4444 12-bit).*
+*Real cinema large-container verification (external HDD / local SSD, anonymous sizes): **4K H.264 MP4 (199 MB)** Cold Open `97.70 -> 3.22 ms` (**`30.3x`**), KF `18.14 -> 14.68 ms` (`-19.1%`); **25.8 GB MP4 (181k entries)** Cold Open `49.96 -> 15.25 ms` (**`3.28x`**), KF `3.92 -> 2.74 ms` (`av_seek_frame 0.25 -> 0.05 ms` = **`5.0x`**); **59.4 GB 4K HEVC MKV** Cold Open `6.61 -> 4.89 ms` (**`1.35x`**), KF/Exact `seek=0.00 ms`. On high-entropy film-grain 8K ProRes masters (`5.8–6.9 Gbps`), Deckard's AC entropy + horizontal dual-block consume-and-zero IDCT lead scales even further (`2.3x–2.6x` vs BtbN GCC 16.2.0).*
 
 **Real-Frame 4K HDR10 `ffmpeg` CLI `libswscale` E2E (30 real frames from `jf_4k_hevc_hdr10_40m.mp4` `-ss 10`, zero synthetic pixels):**
 - `4K10 -> 1080p NV12 (bilinear)`: BtbN `682.0 ms` (**`194,637` corrupted UV bytes vs pure C!**) -> Deckard **`440.9 ms`** (**`0` diffs, `1.55x` E2E**)
@@ -131,13 +135,13 @@ Anyone can reproduce these exact numbers on the exact same legally public, SHA-2
 
 ### Official FFmpeg `checkasm`, Binary Footprint & Security Hygiene
 
-| Gate | Official BtbN / Stock 9.1 | `deckard-9.1-p2.4` |
+| Gate | Official BtbN / Stock 9.1 | `deckard-9.1-p3` |
 |---|---|---|
 | Upstream FFmpeg `checkasm` (all enabled DSP/swscale tests) | Baseline | **`8,553 / 8,553` PASS** (`1,768` in `sw_scale`) |
 | `checkasm --bench` (`yuv2yuvX_8_4_0_512_accurate`) | `559.7 cyc` (AVX, `10.62x` vs C) | **`329.7 cyc`** (AVX2, **`18.02x` vs C**, `1.70x` vs AVX) |
 | `checkasm --bench` (`yuv2nv12cX_4_512` / `prores_idct_put_12`) | Corrupt NV12 / `1880.0 cyc` C | **`1,028.1 cyc`** (`15.49x` vs C) / **`223.4 cyc`** (`7.50x` vs C) |
-| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B` MSVC) | **`10.53 MiB`** (`11,039,232 B`, **`-8.8%`** PGO; `11.68 MiB` no-PGO) |
-| Decoded Pixel Parity (3-way/4-way FNV-64 across all clips) | Baseline | **`10/10` exact match** (`8.1 == 9.1 == BtbN == Deckard`) |
+| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B` MSVC) | **`10.52 MiB`** (`11,028,992 B`, **`-8.9%`** PGO; `11.71 MiB` no-PGO) |
+| Decoded Pixel Parity (FNV-64 across all 14 public + 3 cinema clips) | Baseline | **`17/17` exact match** (`BtbN == Stock == Deckard`) |
 | End-to-End 4K `ffmpeg` Scale SHA-256 (`-cpuflags 0` pure C vs full AVX2) | NV12 **FAIL** | **`5/5` exact match** (`NV12` bilin/bicub, `BGRA` full/half, `P010LE`) |
 | `libswscale` 40-Case Parity + Canary Row-Overrun Suite (incl. 4K -> 1080p NV12) | `29 / 40` (**`11` FAIL**, `290,059` UV diffs, `151` OOB) | **`40 / 40` PASS** (`0` diffs, `0` OOB) |
 | Local Path & `.pdb` String Leaks / Deterministic PE (`/Brepro`) | `228` leaks / `False` | **`0` leaks** / **`True`** (`10/10` binaries) |
@@ -146,7 +150,7 @@ Anyone can reproduce these exact numbers on the exact same legally public, SHA-2
 
 ## Reproduce on Your Own Machine with the Exact Same Public Real Footage (No Synthetic Files)
 
-**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.4) (or build from source below) and run:
+**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p3) (or build from source below) and run:
 
 ```powershell
 # Auto-downloads official BtbN FFmpeg 9.1 (GCC) + SHA-256-verified real 1080p/4K public corpus
