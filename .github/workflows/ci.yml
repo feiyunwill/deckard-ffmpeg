@@ -47,6 +47,9 @@ jobs:
             exit 1
           fi
           cat checkasm.log
+          HBENCH=$(./build/tests/checkasm/checkasm --test=hevc_idct --bench 2>&1)
+          echo "$HBENCH"
+          echo "::notice title=x86_64 HEVC IDCT AVX2 Bench::$(echo "$HBENCH" | grep -E 'hevc_idct_(16x16|32x32)_(8|10)_(c|sse2|avx|avx2)' | tr '\n' ' ')"
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity
         run: |
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter

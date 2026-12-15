@@ -919,3 +919,333 @@ INIT_IDCT 10, sse2
 INIT_IDCT 10, avx
 ;INIT_IDCT 12, sse2
 ;INIT_IDCT 12, avx
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+;*******************************************************************************
+; 256-bit YMM AVX2 16x16 & 32x32 HEVC IDCT (8 columns/iter, honors col_limit)
+;*******************************************************************************
+
+; Load 8 columns (16 bytes) from two rows and interleave pairs in-lane:
+;   dst = [ (A0,B0),(A1,B1),(A2,B2),(A3,B3) | (A4,B4),(A5,B5),(A6,B6),(A7,B7) ]
+%macro LOAD_INTERLEAVE_YMM 5 ; dst_num, addrA, addrB, tmp1_num, tmp2_num
+    vmovdqu      xm%1, [%2]
+    vmovdqu      xm%4, [%3]
+    vpunpckhwd   xm%5, xm%1, xm%4
+    vpunpcklwd   xm%1, xm%1, xm%4
+    vinserti128  m%1,  m%1,  xm%5, 1
+%endmacro
+
+; In-register 8x8 int16 transpose on 4 YMMs (%1..%4 = [r0|r4]..[r3|r7]),
+; scratch %5..%8. Result: %1=[c0|c1], %2=[c2|c3], %3=[c4|c5], %4=[c6|c7].
+%macro TRANSPOSE_8x8_REGS 8 ; r0, r1, r2, r3, t0, t1, t2, t3
+    vpunpcklwd   m%5, m%1, m%2
+    vpunpckhwd   m%6, m%1, m%2
+    vpunpcklwd   m%7, m%3, m%4
+    vpunpckhwd   m%8, m%3, m%4
+    vpunpckldq   m%1, m%5, m%7
+    vpunpckhdq   m%2, m%5, m%7
+    vpunpckldq   m%3, m%6, m%8
+    vpunpckhdq   m%4, m%6, m%8
+    vpermq       m%1, m%1, 0xD8
+    vpermq       m%2, m%2, 0xD8
+    vpermq       m%3, m%3, 0xD8
+    vpermq       m%4, m%4, 0xD8
+%endmacro
+
+%macro LOAD_8x8_YMM 6 ; base_off, stride, r0, r1, r2, r3
+    vmovdqu      xm%3, [r0 + %1 + 0 * %2]
+    vinserti128  m%3,  m%3, [r0 + %1 + 4 * %2], 1
+    vmovdqu      xm%4, [r0 + %1 + 1 * %2]
+    vinserti128  m%4,  m%4, [r0 + %1 + 5 * %2], 1
+    vmovdqu      xm%5, [r0 + %1 + 2 * %2]
+    vinserti128  m%5,  m%5, [r0 + %1 + 6 * %2], 1
+    vmovdqu      xm%6, [r0 + %1 + 3 * %2]
+    vinserti128  m%6,  m%6, [r0 + %1 + 7 * %2], 1
+%endmacro
+
+%macro STORE_8x8_YMM 6 ; base_off, stride, r0, r1, r2, r3
+    vmovdqu      [r0 + %1 + 0 * %2], xm%3
+    vextracti128 [r0 + %1 + 1 * %2], m%3, 1
+    vmovdqu      [r0 + %1 + 2 * %2], xm%4
+    vextracti128 [r0 + %1 + 3 * %2], m%4, 1
+    vmovdqu      [r0 + %1 + 4 * %2], xm%5
+    vextracti128 [r0 + %1 + 5 * %2], m%5, 1
+    vmovdqu      [r0 + %1 + 6 * %2], xm%6
+    vextracti128 [r0 + %1 + 7 * %2], m%6, 1
+%endmacro
+
+%macro TRANSPOSE_8x8_TILE 2 ; base_off, stride
+    LOAD_8x8_YMM        %1, %2, 0, 1, 2, 3
+    TRANSPOSE_8x8_REGS  0, 1, 2, 3, 4, 5, 6, 7
+    STORE_8x8_YMM       %1, %2, 0, 1, 2, 3
+%endmacro
+
+%macro SWAP_8x8_TILES 3 ; baseA, baseB, stride
+    LOAD_8x8_YMM        %1, %3, 0, 1, 2, 3
+    TRANSPOSE_8x8_REGS  0, 1, 2, 3, 4, 5, 6, 7
+    LOAD_8x8_YMM        %2, %3, 8, 9, 10, 11
+    STORE_8x8_YMM       %2, %3, 0, 1, 2, 3
+    TRANSPOSE_8x8_REGS  8, 9, 10, 11, 4, 5, 6, 7
+    STORE_8x8_YMM       %1, %3, 8, 9, 10, 11
+%endmacro
+
+INIT_YMM avx2
+
+cglobal hevc_idct_transpose_16x16, 0, 0, 0
+    TRANSPOSE_8x8_TILE    0, 32
+    SWAP_8x8_TILES       16, 256, 32
+    TRANSPOSE_8x8_TILE  272, 32
+    ret
+
+cglobal hevc_idct_transpose_32x32, 0, 0, 0
+    TRANSPOSE_8x8_TILE     0, 64
+    SWAP_8x8_TILES        16,  512, 64
+    SWAP_8x8_TILES        32, 1024, 64
+    SWAP_8x8_TILES        48, 1536, 64
+    TRANSPOSE_8x8_TILE   528, 64
+    SWAP_8x8_TILES       544, 1040, 64
+    SWAP_8x8_TILES       560, 1552, 64
+    TRANSPOSE_8x8_TILE  1056, 64
+    SWAP_8x8_TILES      1072, 1568, 64
+    TRANSPOSE_8x8_TILE  1584, 64
+    ret
+
+; 4-point even stage on 8 columns (m0=(r0,r2), m1=(r1,r3) -> m0..m3 = e8[0..3])
+%macro TR_4x8_YMM 0
+    vbroadcasti128 m4, [pw_64]
+    vpmaddwd       m2, m0, m4           ; e0
+    vbroadcasti128 m4, [pw_83_36]
+    vpmaddwd       m3, m1, m4           ; o0
+    vbroadcasti128 m4, [pw_64_m64]
+    vpmaddwd       m0, m0, m4           ; e1
+    vbroadcasti128 m4, [pw_36_m83]
+    vpmaddwd       m1, m1, m4           ; o1
+    vpaddd         m4, m2, m3           ; e8[0] = e0 + o0
+    vpsubd         m3, m2, m3           ; e8[3] = e0 - o0
+    vpsubd         m2, m0, m1           ; e8[2] = e1 - o1
+    vpaddd         m1, m0, m1           ; e8[1] = e1 + o1
+    vmovdqa        m0, m4
+%endmacro
+
+%macro E8_O8_YMM 5 ; coeffA, coeffB, e8_reg, dst_plus, dst_minus
+    vbroadcasti128 m6, [%1]
+    vpmaddwd       m6, m4, m6
+    vbroadcasti128 m7, [%2]
+    vpmaddwd       m7, m5, m7
+    vpaddd         m6, m6, m7
+    vpaddd         %4, %3, m6
+    vpsubd         %5, %3, m6
+%endmacro
+
+; Compute 8x8 e16[0..7] in m8..m15 for 8 columns at byte offset %1
+; %1 = col byte offset, %2 = row_stride (32 for 16x16, 64 for 32x32), %3 = step (2 for 16x16, 4 for 32x32)
+%macro TR_8x8_E16_YMM 3
+    LOAD_INTERLEAVE_YMM 0, r0 + %1 + 0 * %3 * %2, r0 + %1 + 4 * %3 * %2, 4, 5
+    LOAD_INTERLEAVE_YMM 1, r0 + %1 + 2 * %3 * %2, r0 + %1 + 6 * %3 * %2, 4, 5
+    TR_4x8_YMM
+    LOAD_INTERLEAVE_YMM 4, r0 + %1 + 1 * %3 * %2, r0 + %1 + 3 * %3 * %2, 6, 7
+    LOAD_INTERLEAVE_YMM 5, r0 + %1 + 5 * %3 * %2, r0 + %1 + 7 * %3 * %2, 6, 7
+    E8_O8_YMM pw_89_75,  pw_50_18,   m0, m8,  m15
+    E8_O8_YMM pw_75_m18, pw_m89_m50, m1, m9,  m14
+    E8_O8_YMM pw_50_m89, pw_18_75,   m2, m10, m13
+    E8_O8_YMM pw_18_m50, pw_75_m89,  m3, m11, m12
+%endmacro
+
+%macro ADD_ROWS_YMM 5 ; coeffA_addr, coeffB_addr, inA, inB, is_first
+    vbroadcasti128 m5, [%1]
+    vpmaddwd       m5, %3, m5
+    vbroadcasti128 m6, [%2]
+    vpmaddwd       m6, %4, m6
+%if %5 == 1
+    vpaddd         m7, m5, m6
+%else
+    vpaddd         m5, m5, m6
+    vpaddd         m7, m7, m5
+%endif
+%endmacro
+
+; Finalize one pair (k, 15-k) of 16-point transform on 8 columns
+; %1=coeffs_addr, %2=dst_plus_off, %3=dst_minus_off, %4=shift, %5=bias_reg,
+; %6=is_32 (0=store packed to r0, 1=store 32-bit to rsp), %7=e16_reg,
+; %8=stk_plus, %9=stk_minus
+%macro E16_O16_YMM 9
+    ADD_ROWS_YMM %1,      %1 + 16, m0, m1, 1
+    ADD_ROWS_YMM %1 + 32, %1 + 48, m2, m3, 0
+%if %6 == 0
+    vpaddd       %7, %7, %5
+    vpaddd       m4, %7, m7
+    vpsubd       m5, %7, m7
+    vpsrad       m4, m4, %4
+    vpsrad       m5, m5, %4
+    vpackssdw    m4, m4, m5
+    vpermq       m4, m4, 0xD8
+    vmovdqu      [r0 + %2], xm4
+    vextracti128 [r0 + %3], m4, 1
+%else
+    vpaddd       m4, %7, m7
+    vpsubd       m5, %7, m7
+    vmovdqa      [rsp + %8], m4
+    vmovdqa      [rsp + %9], m5
+%endif
+%endmacro
+
+; Clean TR_16x8_YMM without double bias on row 0:
+%macro E16_O16_ROW0_YMM 8 ; coeffs_addr, dst_plus, dst_minus, shift, bias_mem, is_32, stk_plus, stk_minus
+    ADD_ROWS_YMM %1,      %1 + 16, m0, m1, 1
+    ADD_ROWS_YMM %1 + 32, %1 + 48, m2, m3, 0
+%if %6 == 0
+    vbroadcasti128 m4, [%5]
+    vpaddd       m8, m8, m4
+    vpaddd       m4, m8, m7
+    vpsubd       m5, m8, m7
+    vpsrad       m4, m4, %4
+    vpsrad       m5, m5, %4
+    vpackssdw    m4, m4, m5
+    vpermq       m4, m4, 0xD8
+    vmovdqu      [r0 + %2], xm4
+    vextracti128 [r0 + %3], m4, 1
+    vbroadcasti128 m8, [%5]
+%else
+    vpaddd       m4, m8, m7
+    vpsubd       m5, m8, m7
+    vmovdqa      [rsp + %7], m4
+    vmovdqa      [rsp + %8], m5
+%endif
+%endmacro
+
+%macro TR_16x8_YMM 6 ; col_off, shift, bias_mem, row_stride, odd_step, is_32
+    TR_8x8_E16_YMM %1, %4, 2 * %5
+
+    LOAD_INTERLEAVE_YMM 0, r0 + %1 +  1 * %5 * %4, r0 + %1 +  3 * %5 * %4, 4, 5
+    LOAD_INTERLEAVE_YMM 1, r0 + %1 +  5 * %5 * %4, r0 + %1 +  7 * %5 * %4, 4, 5
+    LOAD_INTERLEAVE_YMM 2, r0 + %1 +  9 * %5 * %4, r0 + %1 + 11 * %5 * %4, 4, 5
+    LOAD_INTERLEAVE_YMM 3, r0 + %1 + 13 * %5 * %4, r0 + %1 + 15 * %5 * %4, 4, 5
+
+    E16_O16_ROW0_YMM trans_coeffs16 + 0 * 64, 0 * %4 + %1, 15 * %4 + %1, %2, %3, %6, 0 * 32, 15 * 32
+    E16_O16_YMM      trans_coeffs16 + 1 * 64, 1 * %4 + %1, 14 * %4 + %1, %2, m8, %6, m9,  1 * 32, 14 * 32
+    E16_O16_YMM      trans_coeffs16 + 2 * 64, 2 * %4 + %1, 13 * %4 + %1, %2, m8, %6, m10, 2 * 32, 13 * 32
+    E16_O16_YMM      trans_coeffs16 + 3 * 64, 3 * %4 + %1, 12 * %4 + %1, %2, m8, %6, m11, 3 * 32, 12 * 32
+    E16_O16_YMM      trans_coeffs16 + 4 * 64, 4 * %4 + %1, 11 * %4 + %1, %2, m8, %6, m12, 4 * 32, 11 * 32
+    E16_O16_YMM      trans_coeffs16 + 5 * 64, 5 * %4 + %1, 10 * %4 + %1, %2, m8, %6, m13, 5 * 32, 10 * 32
+    E16_O16_YMM      trans_coeffs16 + 6 * 64, 6 * %4 + %1,  9 * %4 + %1, %2, m8, %6, m14, 6 * 32,  9 * 32
+    E16_O16_YMM      trans_coeffs16 + 7 * 64, 7 * %4 + %1,  8 * %4 + %1, %2, m8, %6, m15, 7 * 32,  8 * 32
+%endmacro
+
+%macro IDCT_16x16_AVX2 1 ; bitdepth
+cglobal hevc_idct_16x16_%1, 2, 2, 16, coeffs, col_limit
+    ; Pass 1 (columns): always transform cols 0..7; skip cols 8..15 if col_limit <= 8
+    TR_16x8_YMM  0, 7, pd_64, 32, 1, 0
+    cmp col_limitd, 8
+    jle .pass1_done
+    TR_16x8_YMM 16, 7, pd_64, 32, 1, 0
+.pass1_done:
+    call hevc_idct_transpose_16x16_avx2
+
+    ; Pass 2 (rows, now columns): transform all 16 columns (2 strips of 8)
+    DEFINE_BIAS %1
+    TR_16x8_YMM  0, shift, arr_add, 32, 1, 0
+    TR_16x8_YMM 16, shift, arr_add, 32, 1, 0
+
+    call hevc_idct_transpose_16x16_avx2
+    RET
+%endmacro
+
+%macro ADD_ROWS32_YMM 5 ; coeffA, coeffB, inA, inB, is_first
+    vbroadcasti128 m8, [%1]
+    vpmaddwd       m8, %3, m8
+    vbroadcasti128 m9, [%2]
+    vpmaddwd       m9, %4, m9
+%if %5 == 1
+    vpaddd         m10, m8, m9
+%else
+    vpaddd         m8,  m8, m9
+    vpaddd         m10, m10, m8
+%endif
+%endmacro
+
+; Full 32x8 transform pass on 8 columns at byte offset %1
+; %1=col_off (e.g. 16*r1), %2=bitdepth, %3=is_pass1 (1 or 0)
+%macro TR_32x8_YMM 3
+    TR_16x8_YMM %1, 7, pd_64, 64, 2, 1
+
+    LOAD_INTERLEAVE_YMM 0, r0 + %1 +  1 * 64, r0 + %1 +  3 * 64, 8, 9
+    LOAD_INTERLEAVE_YMM 1, r0 + %1 +  5 * 64, r0 + %1 +  7 * 64, 8, 9
+    LOAD_INTERLEAVE_YMM 2, r0 + %1 +  9 * 64, r0 + %1 + 11 * 64, 8, 9
+    LOAD_INTERLEAVE_YMM 3, r0 + %1 + 13 * 64, r0 + %1 + 15 * 64, 8, 9
+    LOAD_INTERLEAVE_YMM 4, r0 + %1 + 17 * 64, r0 + %1 + 19 * 64, 8, 9
+    LOAD_INTERLEAVE_YMM 5, r0 + %1 + 21 * 64, r0 + %1 + 23 * 64, 8, 9
+    LOAD_INTERLEAVE_YMM 6, r0 + %1 + 25 * 64, r0 + %1 + 27 * 64, 8, 9
+    LOAD_INTERLEAVE_YMM 7, r0 + %1 + 29 * 64, r0 + %1 + 31 * 64, 8, 9
+
+%if %3 == 1
+    %assign shift 7
+    vbroadcasti128 m14, [pd_64]
+%else
+    DEFINE_BIAS %2
+    vbroadcasti128 m14, [arr_add]
+%endif
+
+    lea r2, [trans_coeff32 + 15 * 128]
+    lea r3, [r0 + %1]
+    lea r4, [r3 + 16 * 64]
+    mov r5d, 15 * 32
+%%loop32:
+    ADD_ROWS32_YMM r2 +  0, r2 +  16, m0, m1, 1
+    ADD_ROWS32_YMM r2 + 32, r2 +  48, m2, m3, 0
+    ADD_ROWS32_YMM r2 + 64, r2 +  80, m4, m5, 0
+    ADD_ROWS32_YMM r2 + 96, r2 + 112, m6, m7, 0
+
+    vpaddd       m11, m14, [rsp + r5]
+    vpaddd       m12, m11, m10
+    vpsubd       m11, m11, m10
+    vpsrad       m12, m12, shift
+    vpsrad       m11, m11, shift
+    vpackssdw    m12, m12, m11
+    vpermq       m12, m12, 0xD8
+    vmovdqu      [r3 + r5 * 2], xm12
+    vextracti128 [r4], m12, 1
+
+    sub r2, 128
+    add r4, 64
+    sub r5d, 32
+    jge %%loop32
+%endmacro
+
+%macro IDCT_32x32_AVX2 1 ; bitdepth
+cglobal hevc_idct_32x32_%1, 2, 6, 16, 512, coeffs, col_limit
+    ; Pass 1 (columns): process ceil(clamp(col_limit, 1, 32) / 8) strips of 8 cols
+    cmp   col_limitd, 32
+    mov   r2d, 32
+    cmovg col_limitd, r2d
+    cmp   col_limitd, 1
+    mov   r2d, 1
+    cmovl col_limitd, r2d
+    add   col_limitd, 7
+    shr   col_limitd, 3
+    dec   col_limitd
+    shl   col_limitd, 4
+.loop32_p1_run:
+    TR_32x8_YMM r1, %1, 1
+    sub   r1d, 16
+    jge   .loop32_p1_run
+
+    call hevc_idct_transpose_32x32_avx2
+
+    ; Pass 2 (rows, now columns): all 4 strips of 8 cols (offsets 48, 32, 16, 0)
+    mov   r1d, 48
+.loop32_p2:
+    TR_32x8_YMM r1, %1, 0
+    sub   r1d, 16
+    jge   .loop32_p2
+
+    call hevc_idct_transpose_32x32_avx2
+    RET
+%endmacro
+
+IDCT_16x16_AVX2 8
+IDCT_16x16_AVX2 10
+IDCT_32x32_AVX2 8
+IDCT_32x32_AVX2 10
+
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL

@@ -85,6 +85,10 @@ void ff_hevc_idct_32x32_10_ ## opt(int16_t *coeffs, int col_limit);
 
 IDCT_FUNCS(sse2)
 IDCT_FUNCS(avx)
+void ff_hevc_idct_16x16_8_avx2 (int16_t *coeffs, int col_limit);
+void ff_hevc_idct_16x16_10_avx2(int16_t *coeffs, int col_limit);
+void ff_hevc_idct_32x32_8_avx2 (int16_t *coeffs, int col_limit);
+void ff_hevc_idct_32x32_10_avx2(int16_t *coeffs, int col_limit);
 
 #define TRANSFORM_LUMA_FUNCS(opt)                            \
 void ff_hevc_transform_4x4_luma_8_  ## opt(int16_t *coeffs); \
@@ -897,6 +901,8 @@ void ff_hevc_dsp_init_x86(HEVCDSPContext *c, const int bit_depth)
             c->idct_dc[3] = ff_hevc_idct_32x32_dc_8_avx2;
 
 #if ARCH_X86_64
+            c->idct[2] = ff_hevc_idct_16x16_8_avx2;
+            c->idct[3] = ff_hevc_idct_32x32_8_avx2;
             c->put_hevc_epel[7][0][0] = hevc_put_pel_pixels32_8_avx2;
             c->put_hevc_epel[8][0][0] = hevc_put_pel_pixels48_8_avx2;
             c->put_hevc_epel[9][0][0] = hevc_put_pel_pixels64_8_avx2;
@@ -1074,6 +1080,8 @@ void ff_hevc_dsp_init_x86(HEVCDSPContext *c, const int bit_depth)
             c->idct_dc[3] = ff_hevc_idct_32x32_dc_10_avx2;
 
 #if ARCH_X86_64
+            c->idct[2] = ff_hevc_idct_16x16_10_avx2;
+            c->idct[3] = ff_hevc_idct_32x32_10_avx2;
             c->put_hevc_epel[5][0][0] = hevc_put_pel_pixels16_10_avx2;
             c->put_hevc_epel[6][0][0] = hevc_put_pel_pixels24_10_avx2;
             c->put_hevc_epel[7][0][0] = hevc_put_pel_pixels32_10_avx2;
