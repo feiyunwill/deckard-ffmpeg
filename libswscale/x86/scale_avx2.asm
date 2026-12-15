@@ -412,5 +412,386 @@ cglobal hscale10to15_4_half, 6, 9, 6, pos0, dst, w, src, filter, fltpos, cnt, en
     jl .tail_loop
 .end:
     RET
+
+;-----------------------------------------------------------------------------
+; 1:1 Identity 10/12-bit horizontal pass (AVX2 streaming: 32 px/iter).
+; Exact: (src[x] * 16384) >> (9|11) == src[x] << (5|3).
+;-----------------------------------------------------------------------------
+%macro HSCALE_HIGH_ID 2 ; %1 = srcBpc (10 or 12), %2 = lshift (5 or 3)
+cglobal hscale%1to15_1_id, 4, 5, 2, tmp0, dst, w, src, x
+    movsxd          wq, wd
+    xor             xq, xq
+    lea          tmp0q, [wq - 32]
+    cmp             xq, tmp0q
+    jg .tail16
+.loop32:
+    vmovdqu         m0, [srcq + xq*2]
+    vmovdqu         m1, [srcq + xq*2 + 32]
+    vpsllw          m0, m0, %2
+    vpsllw          m1, m1, %2
+    vmovdqu [dstq + xq*2], m0
+    vmovdqu [dstq + xq*2 + 32], m1
+    add             xq, 32
+    cmp             xq, tmp0q
+    jle .loop32
+.tail16:
+    lea          tmp0q, [xq + 16]
+    cmp          tmp0q, wq
+    jg .tail8
+    vmovdqu         m0, [srcq + xq*2]
+    vpsllw          m0, m0, %2
+    vmovdqu [dstq + xq*2], m0
+    add             xq, 16
+.tail8:
+    lea          tmp0q, [xq + 8]
+    cmp          tmp0q, wq
+    jg .tail1
+    vmovdqu        xm0, [srcq + xq*2]
+    vpsllw         xm0, xm0, %2
+    vmovdqu [dstq + xq*2], xm0
+    add             xq, 8
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    movzx        tmp0d, word [srcq + xq*2]
+    shl          tmp0d, %2
+    mov  [dstq + xq*2], tmp0w
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endmacro
+
+HSCALE_HIGH_ID 10, 5
+HSCALE_HIGH_ID 12, 3
+
+;-----------------------------------------------------------------------------
+; Shift-invariant 2:1 streaming 8-tap (bicubic) & 12-tap (Lanczos) 10/12-bit
+; AVX2 horizontal downscalers (16 px/iter, zero filterPos/filter loads in loop).
+;-----------------------------------------------------------------------------
+%macro HSCALE_BORDER_DOT 3 ; %1 = shift, %2 = fsize (8 or 12), %3 = fltptr_reg
+    movsxd       pos0q, dword [fltposq + cntq*4]
+%if %2 == 8
+    vmovdqu        xm0, [srcq + pos0q*2]
+    vpmaddwd       xm0, xm0, [%3]
+    vphaddd        xm0, xm0, xm0
+    vphaddd        xm0, xm0, xm0
+%else
+    vmovdqu        xm0, [srcq + pos0q*2]
+    vpmaddwd       xm0, xm0, [%3]
+    vmovq          xm1, [srcq + pos0q*2 + 16]
+    vpmaddwd       xm1, xm1, [%3 + 16]
+    vphaddd        xm0, xm0, xm1
+    vphaddd        xm0, xm0, xm0
+    vphaddd        xm0, xm0, xm0
+%endif
+    vpsrad         xm0, xm0, %1
+    vpackssdw      xm0, xm0, xm0
+    vpextrw [dstq + cntq*2], xm0, 0
+%endmacro
+
+%macro HSCALE_HIGH_HALF_CONST 3 ; %1 = srcBpc (10/12), %2 = shift (9/11), %3 = fsize (8/12)
+%assign HALF_LEFT (%3 / 2)
+%assign HALF_FBYTES (%3 * 2)
+cglobal hscale%1to15_%3_half, 6, 10, 12, pos0, dst, w, src, filter, fltpos, cnt, end, ptr, tmp
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+
+    xor           cntq, cntq
+    mov           tmpq, filterq
+.left_loop:
+    HSCALE_BORDER_DOT %2, %3, tmpq
+    add           tmpq, HALF_FBYTES
+    inc           cntq
+    cmp           cntq, HALF_LEFT
+    jl .left_loop
+
+    lea           endq, [wq - HALF_LEFT - 16]
+    cmp           cntq, endq
+    jg .right_prep
+
+    ; Broadcast constant filter weight pairs from interior filter[HALF_LEFT * fsize]
+    vpbroadcastd    m6, [tmpq +  0]
+    vpbroadcastd    m7, [tmpq +  4]
+    vpbroadcastd    m8, [tmpq +  8]
+    vpbroadcastd    m9, [tmpq + 12]
+%if %3 == 12
+    vpbroadcastd   m10, [tmpq + 16]
+    vpbroadcastd   m11, [tmpq + 20]
+%endif
+    movsxd       pos0q, dword [fltposq + HALF_LEFT*4]
+    lea           ptrq, [srcq + pos0q*2]
+
+.loop16:
+    vmovdqu         m2, [ptrq +  0]
+    vpmaddwd        m0, m2, m6
+    vmovdqu         m2, [ptrq +  4]
+    vpmaddwd        m2, m2, m7
+    vpaddd          m0, m0, m2
+    vmovdqu         m2, [ptrq +  8]
+    vpmaddwd        m2, m2, m8
+    vpaddd          m0, m0, m2
+    vmovdqu         m2, [ptrq + 12]
+    vpmaddwd        m2, m2, m9
+    vpaddd          m0, m0, m2
+%if %3 == 12
+    vmovdqu         m2, [ptrq + 16]
+    vpmaddwd        m2, m2, m10
+    vpaddd          m0, m0, m2
+    vmovdqu         m2, [ptrq + 20]
+    vpmaddwd        m2, m2, m11
+    vpaddd          m0, m0, m2
+%endif
+
+    vmovdqu         m2, [ptrq + 32]
+    vpmaddwd        m1, m2, m6
+    vmovdqu         m2, [ptrq + 36]
+    vpmaddwd        m2, m2, m7
+    vpaddd          m1, m1, m2
+    vmovdqu         m2, [ptrq + 40]
+    vpmaddwd        m2, m2, m8
+    vpaddd          m1, m1, m2
+    vmovdqu         m2, [ptrq + 44]
+    vpmaddwd        m2, m2, m9
+    vpaddd          m1, m1, m2
+%if %3 == 12
+    vmovdqu         m2, [ptrq + 48]
+    vpmaddwd        m2, m2, m10
+    vpaddd          m1, m1, m2
+    vmovdqu         m2, [ptrq + 52]
+    vpmaddwd        m2, m2, m11
+    vpaddd          m1, m1, m2
+%endif
+
+    vpsrad          m0, m0, %2
+    vpsrad          m1, m1, %2
+    vpackssdw       m0, m0, m1
+    vpermq          m0, m0, 0xD8
+    vmovdqu [dstq + cntq*2], m0
+
+    add           ptrq, 64
+    add           cntq, 16
+    cmp           cntq, endq
+    jle .loop16
+
+.right_prep:
+    cmp           cntq, wq
+    jge .end
+    imul          tmpq, cntq, HALF_FBYTES
+    add           tmpq, filterq
+.right_loop:
+    HSCALE_BORDER_DOT %2, %3, tmpq
+    add           tmpq, HALF_FBYTES
+    inc           cntq
+    cmp           cntq, wq
+    jl .right_loop
+.end:
+    RET
+%endmacro
+
+HSCALE_HIGH_HALF_CONST 10, 9,  8
+HSCALE_HIGH_HALF_CONST 12, 11, 8
+HSCALE_HIGH_HALF_CONST 10, 9,  12
+HSCALE_HIGH_HALF_CONST 12, 11, 12
+
+;-----------------------------------------------------------------------------
+; Shift-invariant 1:2 period-2 streaming 4-tap 10-bit AVX2 upsampler
+; (16 output px/iter from 8 input steps; zero filterPos/filter loads in loop).
+;-----------------------------------------------------------------------------
+cglobal hscale10to15_4_up2, 6, 11, 11, pos0, dst, w, src, filter, fltpos, cnt, end, ptre, ptro, tmp
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+
+    xor           cntq, cntq
+.left_loop:
+    movsxd       pos0q, dword [fltposq + cntq*4]
+    vmovq          xm0, [srcq + pos0q*2]
+    vmovq          xm1, [filterq + cntq*8]
+    vpmaddwd       xm0, xm0, xm1
+    vphaddd        xm0, xm0, xm0
+    vpsrad         xm0, xm0, 9
+    vpackssdw      xm0, xm0, xm0
+    vpextrw [dstq + cntq*2], xm0, 0
+    inc           cntq
+    cmp           cntq, 4
+    jl .left_loop
+
+    lea           endq, [wq - 4 - 16]
+    cmp           cntq, endq
+    jg .right_loop
+
+    ; Constant period-2 weights: even at filter[4*4], odd at filter[5*4]
+    vpbroadcastd    m7, [filterq + 32]   ; we01
+    vpbroadcastd    m8, [filterq + 36]   ; we23
+    vpbroadcastd    m9, [filterq + 40]   ; wo01
+    vpbroadcastd   m10, [filterq + 44]   ; wo23
+    movsxd       pos0q, dword [fltposq + 16]
+    lea          ptreq, [srcq + pos0q*2]
+    movsxd       pos0q, dword [fltposq + 20]
+    lea          ptroq, [srcq + pos0q*2]
+
+.loop16:
+    ; 8 even outputs from ptre[0..10]
+    vmovdqu        xm0, [ptreq + 0]
+    vmovdqu        xm1, [ptreq + 2]
+    vpunpcklwd     xm2, xm0, xm1
+    vpunpckhwd     xm3, xm0, xm1
+    vinserti128     m2, m2, xm3, 1
+    vpmaddwd        m2, m2, m7
+
+    vmovdqu        xm0, [ptreq + 4]
+    vmovdqu        xm1, [ptreq + 6]
+    vpunpcklwd     xm3, xm0, xm1
+    vpunpckhwd     xm4, xm0, xm1
+    vinserti128     m3, m3, xm4, 1
+    vpmaddwd        m3, m3, m8
+    vpaddd          m2, m2, m3
+    vpsrad          m2, m2, 9
+    vpackssdw       m2, m2, m2
+    vpermq          m2, m2, 0xD8         ; xm2 = [e0..e7]
+
+    ; 8 odd outputs from ptro[0..10]
+    vmovdqu        xm0, [ptroq + 0]
+    vmovdqu        xm1, [ptroq + 2]
+    vpunpcklwd     xm5, xm0, xm1
+    vpunpckhwd     xm3, xm0, xm1
+    vinserti128     m5, m5, xm3, 1
+    vpmaddwd        m5, m5, m9
+
+    vmovdqu        xm0, [ptroq + 4]
+    vmovdqu        xm1, [ptroq + 6]
+    vpunpcklwd     xm3, xm0, xm1
+    vpunpckhwd     xm4, xm0, xm1
+    vinserti128     m3, m3, xm4, 1
+    vpmaddwd        m3, m3, m10
+    vpaddd          m5, m5, m3
+    vpsrad          m5, m5, 9
+    vpackssdw       m5, m5, m5
+    vpermq          m5, m5, 0xD8         ; xm5 = [o0..o7]
+
+    ; Interleave [e0,o0, e1,o1, ..., e7,o7]
+    vpunpcklwd     xm0, xm2, xm5
+    vpunpckhwd     xm1, xm2, xm5
+    vinserti128     m0, m0, xm1, 1
+    vmovdqu [dstq + cntq*2], m0
+
+    add          ptreq, 16
+    add          ptroq, 16
+    add           cntq, 16
+    cmp           cntq, endq
+    jle .loop16
+
+.right_loop:
+    cmp           cntq, wq
+    jge .end
+    movsxd       pos0q, dword [fltposq + cntq*4]
+    vmovq          xm0, [srcq + pos0q*2]
+    vmovq          xm1, [filterq + cntq*8]
+    vpmaddwd       xm0, xm0, xm1
+    vphaddd        xm0, xm0, xm0
+    vpsrad         xm0, xm0, 9
+    vpackssdw      xm0, xm0, xm0
+    vpextrw [dstq + cntq*2], xm0, 0
+    inc           cntq
+    jmp .right_loop
+.end:
+    RET
+
+;-----------------------------------------------------------------------------
+; General AVX2 high-bit-depth horizontal scaler for any filterSize % 4 == 0
+; (replaces SSSE3 fallback for Lanczos / arbitrary filterSize > 8).
+;-----------------------------------------------------------------------------
+%macro HSCALE_HIGH_X4 2 ; %1 = srcBpc (10 or 12), %2 = shift (9 or 11)
+cglobal hscale%1to15_X4, 7, 13, 6, pos0, dst, w, src, filter, fltpos, fltsize, pos1, pos2, pos3, fltstep, k, fltp
+    movsxd          wq, wd
+    test            wq, wq
+    jle .end
+    movsxd    fltsizeq, fltsized
+    lea       fltstepq, [fltsizeq*2]     ; bytes per output pixel's filter
+
+.loop4:
+    cmp             wq, 4
+    jl .tail1
+    movsxd       pos0q, dword [fltposq +  0]
+    movsxd       pos1q, dword [fltposq +  4]
+    movsxd       pos2q, dword [fltposq +  8]
+    movsxd       pos3q, dword [fltposq + 12]
+    lea          pos0q, [srcq + pos0q*2]
+    lea          pos1q, [srcq + pos1q*2]
+    lea          pos2q, [srcq + pos2q*2]
+    lea          pos3q, [srcq + pos3q*2]
+    vpxor           m4, m4, m4
+    xor             kq, kq
+.inner4:
+    vmovq          xm0, [pos0q + kq*2]
+    vmovhps        xm0, xm0, [pos1q + kq*2]
+    vmovq          xm1, [pos2q + kq*2]
+    vmovhps        xm1, xm1, [pos3q + kq*2]
+    vinserti128     m0, m0, xm1, 1
+
+    lea          fltpq, [filterq + kq*2]
+    vmovq          xm2, [fltpq]
+    add          fltpq, fltstepq
+    vmovhps        xm2, xm2, [fltpq]
+    add          fltpq, fltstepq
+    vmovq          xm3, [fltpq]
+    add          fltpq, fltstepq
+    vmovhps        xm3, xm3, [fltpq]
+    vinserti128     m2, m2, xm3, 1
+
+    vpmaddwd        m0, m0, m2
+    vpaddd          m4, m4, m0
+    add             kq, 4
+    cmp             kq, fltsizeq
+    jl .inner4
+
+    vphaddd         m4, m4, m4
+    vpsrad          m4, m4, %2
+    vpackssdw       m4, m4, m4
+    vextracti128   xm5, m4, 1
+    vpunpckldq     xm4, xm4, xm5
+    vmovq       [dstq], xm4
+
+    lea        filterq, [filterq + fltstepq*4]
+    add        fltposq, 16
+    add           dstq, 8
+    sub             wq, 4
+    jmp .loop4
+
+.tail1:
+    test            wq, wq
+    jle .end
+.tail1_loop:
+    movsxd       pos0q, dword [fltposq]
+    lea          pos0q, [srcq + pos0q*2]
+    vpxor          xm4, xm4, xm4
+    xor             kq, kq
+.tail1_inner:
+    vmovq          xm0, [pos0q + kq*2]
+    vmovq          xm2, [filterq + kq*2]
+    vpmaddwd       xm0, xm0, xm2
+    vpaddd         xm4, xm4, xm0
+    add             kq, 4
+    cmp             kq, fltsizeq
+    jl .tail1_inner
+    vphaddd        xm4, xm4, xm4
+    vpsrad         xm4, xm4, %2
+    vpackssdw      xm4, xm4, xm4
+    vpextrw     [dstq], xm4, 0
+    add        filterq, fltstepq
+    add        fltposq, 4
+    add           dstq, 2
+    dec             wq
+    jg .tail1_loop
+.end:
+    RET
+%endmacro
+
+HSCALE_HIGH_X4 10, 9
+HSCALE_HIGH_X4 12, 11
 %endif
 %endif

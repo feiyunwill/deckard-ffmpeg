@@ -257,10 +257,41 @@ SCALE_FUNC(4, 10, 15, avx2);
 SCALE_FUNC(4, 12, 15, avx2);
 SCALE_FUNC(8, 10, 15, avx2);
 SCALE_FUNC(8, 12, 15, avx2);
+SCALE_FUNC(X4, 10, 15, avx2);
+SCALE_FUNC(X4, 12, 15, avx2);
+SCALE_FUNC(1_id, 10, 15, avx2);
+SCALE_FUNC(1_id, 12, 15, avx2);
+SCALE_FUNC(8_half, 10, 15, avx2);
+SCALE_FUNC(8_half, 12, 15, avx2);
+SCALE_FUNC(12_half, 10, 15, avx2);
+SCALE_FUNC(12_half, 12, 15, avx2);
 void ff_hscale10to15_4_half_avx2(SwsInternal *c, int16_t *data,
                                  int dstW, const uint8_t *src,
                                  const int16_t *filter,
                                  const int32_t *filterPos, int filterSize);
+void ff_hscale10to15_4_up2_avx2(SwsInternal *c, int16_t *data,
+                                int dstW, const uint8_t *src,
+                                const int16_t *filter,
+                                const int32_t *filterPos, int filterSize);
+
+static int is_hscale_identity_filter(const int16_t *filter,
+                                     const int32_t *filterPos,
+                                     int filterSize, int dstW, int srcW)
+{
+    if (!filter || !filterPos || filterSize <= 0 || dstW <= 0 || dstW > srcW)
+        return 0;
+    for (int x = 0; x < dstW; x++) {
+        int k = x - filterPos[x];
+        const int16_t *f = filter + (size_t)x * filterSize;
+        if (k < 0 || k >= filterSize || f[k] != 16384)
+            return 0;
+        for (int j = 0; j < filterSize; j++) {
+            if (j != k && f[j] != 0)
+                return 0;
+        }
+    }
+    return 1;
+}
 
 static int is_hscale10_4_half_filter(const int16_t *filter,
                                      const int32_t *filterPos,
@@ -272,6 +303,53 @@ static int is_hscale10_4_half_filter(const int16_t *filter,
         const int16_t *f = filter + (size_t)x * 4;
         if (filterPos[x] != 2 * x - 1 ||
             f[0] != 2048 || f[1] != 6144 || f[2] != 6144 || f[3] != 2048)
+            return 0;
+    }
+    return 1;
+}
+
+static int is_hscale_half_const_filter(const int16_t *filter,
+                                       const int32_t *filterPos,
+                                       int filterSize, int dstW, int srcW)
+{
+    int left = filterSize / 2;
+    int right = dstW - left;
+    int base_off;
+    const int16_t *ref_f;
+    if (!filter || !filterPos || dstW < filterSize + 16 || srcW < 2 * dstW)
+        return 0;
+    base_off = filterPos[left] - 2 * left;
+    ref_f = filter + (size_t)left * filterSize;
+    for (int x = left; x < right; x++) {
+        if (filterPos[x] != 2 * x + base_off)
+            return 0;
+        if (filterPos[x] < 0 || filterPos[x] + filterSize > srcW)
+            return 0;
+        if (memcmp(filter + (size_t)x * filterSize, ref_f, (size_t)filterSize * sizeof(int16_t)) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static int is_hscale10_4_up2_filter(const int16_t *filter,
+                                    const int32_t *filterPos,
+                                    int dstW, int srcW)
+{
+    int off_e, off_o;
+    const int16_t *fe, *fo;
+    if (!filter || !filterPos || dstW < 24 || dstW != 2 * srcW)
+        return 0;
+    off_e = filterPos[4] - 2;
+    off_o = filterPos[5] - 2;
+    fe = filter + 4 * 4;
+    fo = filter + 5 * 4;
+    for (int x = 4; x < dstW - 4; x += 2) {
+        int k = x >> 1;
+        if (filterPos[x]     != k + off_e || filterPos[x]     < 0 || filterPos[x]     + 4 > srcW ||
+            filterPos[x + 1] != k + off_o || filterPos[x + 1] < 0 || filterPos[x + 1] + 4 > srcW)
+            return 0;
+        if (memcmp(filter + (size_t)x * 4, fe, 8) != 0 ||
+            memcmp(filter + (size_t)(x + 1) * 4, fo, 8) != 0)
             return 0;
     }
     return 1;
@@ -341,6 +419,13 @@ INPUT_FUNC(argb, avx2);
 INPUT_FUNC(abgr, avx2);
 INPUT_FUNC(rgb24, avx2);
 INPUT_FUNC(bgr24, avx2);
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+INPUT_Y_FUNC(p010LE, avx2);
+INPUT_Y_FUNC(p012LE, avx2);
+INPUT_UV_FUNC(p010LE, avx2);
+INPUT_UV_FUNC(p012LE, avx2);
+INPUT_UV_FUNC(p016LE, avx2);
+#endif
 
 #if ARCH_X86_64
 #define YUV2NV_DECL(fmt, opt) \
@@ -872,31 +957,89 @@ switch(c->dstBpc){ \
 #if HAVE_AVX2_EXTERNAL
         if (c->dstBpc <= 14) {
             if (c->srcBpc == 10) {
-                if (c->hLumFilterSize == 4) {
-                    c->hyScale = is_hscale10_4_half_filter(c->hLumFilter, c->hLumFilterPos,
-                                                           c->opts.dst_w, c->opts.src_w)
-                                     ? ff_hscale10to15_4_half_avx2
-                                     : ff_hscale10to15_4_avx2;
+                if (is_hscale_identity_filter(c->hLumFilter, c->hLumFilterPos,
+                                              c->hLumFilterSize, c->opts.dst_w, c->opts.src_w)) {
+                    c->hyScale = ff_hscale10to15_1_id_avx2;
+                } else if (c->hLumFilterSize == 4) {
+                    if (is_hscale10_4_half_filter(c->hLumFilter, c->hLumFilterPos,
+                                                  c->opts.dst_w, c->opts.src_w))
+                        c->hyScale = ff_hscale10to15_4_half_avx2;
+                    else if (is_hscale10_4_up2_filter(c->hLumFilter, c->hLumFilterPos,
+                                                      c->opts.dst_w, c->opts.src_w))
+                        c->hyScale = ff_hscale10to15_4_up2_avx2;
+                    else
+                        c->hyScale = ff_hscale10to15_4_avx2;
                 } else if (c->hLumFilterSize == 8) {
-                    c->hyScale = ff_hscale10to15_8_avx2;
+                    c->hyScale = is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                             8, c->opts.dst_w, c->opts.src_w)
+                                     ? ff_hscale10to15_8_half_avx2
+                                     : ff_hscale10to15_8_avx2;
+                } else if (c->hLumFilterSize == 12 &&
+                           is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                       12, c->opts.dst_w, c->opts.src_w)) {
+                    c->hyScale = ff_hscale10to15_12_half_avx2;
+                } else if ((c->hLumFilterSize & 3) == 0 && c->hLumFilterSize > 8) {
+                    c->hyScale = ff_hscale10to15_X4_avx2;
                 }
-                if (c->hChrFilterSize == 4) {
-                    c->hcScale = is_hscale10_4_half_filter(c->hChrFilter, c->hChrFilterPos,
-                                                           c->chrDstW, c->chrSrcW)
-                                     ? ff_hscale10to15_4_half_avx2
-                                     : ff_hscale10to15_4_avx2;
+
+                if (is_hscale_identity_filter(c->hChrFilter, c->hChrFilterPos,
+                                              c->hChrFilterSize, c->chrDstW, c->chrSrcW)) {
+                    c->hcScale = ff_hscale10to15_1_id_avx2;
+                } else if (c->hChrFilterSize == 4) {
+                    if (is_hscale10_4_half_filter(c->hChrFilter, c->hChrFilterPos,
+                                                  c->chrDstW, c->chrSrcW))
+                        c->hcScale = ff_hscale10to15_4_half_avx2;
+                    else if (is_hscale10_4_up2_filter(c->hChrFilter, c->hChrFilterPos,
+                                                      c->chrDstW, c->chrSrcW))
+                        c->hcScale = ff_hscale10to15_4_up2_avx2;
+                    else
+                        c->hcScale = ff_hscale10to15_4_avx2;
                 } else if (c->hChrFilterSize == 8) {
-                    c->hcScale = ff_hscale10to15_8_avx2;
+                    c->hcScale = is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                             8, c->chrDstW, c->chrSrcW)
+                                     ? ff_hscale10to15_8_half_avx2
+                                     : ff_hscale10to15_8_avx2;
+                } else if (c->hChrFilterSize == 12 &&
+                           is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                       12, c->chrDstW, c->chrSrcW)) {
+                    c->hcScale = ff_hscale10to15_12_half_avx2;
+                } else if ((c->hChrFilterSize & 3) == 0 && c->hChrFilterSize > 8) {
+                    c->hcScale = ff_hscale10to15_X4_avx2;
                 }
             } else if (c->srcBpc == 12) {
-                if (c->hLumFilterSize == 4)
+                if (is_hscale_identity_filter(c->hLumFilter, c->hLumFilterPos,
+                                              c->hLumFilterSize, c->opts.dst_w, c->opts.src_w))
+                    c->hyScale = ff_hscale12to15_1_id_avx2;
+                else if (c->hLumFilterSize == 4)
                     c->hyScale = ff_hscale12to15_4_avx2;
                 else if (c->hLumFilterSize == 8)
-                    c->hyScale = ff_hscale12to15_8_avx2;
-                if (c->hChrFilterSize == 4)
+                    c->hyScale = is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                             8, c->opts.dst_w, c->opts.src_w)
+                                     ? ff_hscale12to15_8_half_avx2
+                                     : ff_hscale12to15_8_avx2;
+                else if (c->hLumFilterSize == 12 &&
+                         is_hscale_half_const_filter(c->hLumFilter, c->hLumFilterPos,
+                                                     12, c->opts.dst_w, c->opts.src_w))
+                    c->hyScale = ff_hscale12to15_12_half_avx2;
+                else if ((c->hLumFilterSize & 3) == 0 && c->hLumFilterSize > 8)
+                    c->hyScale = ff_hscale12to15_X4_avx2;
+
+                if (is_hscale_identity_filter(c->hChrFilter, c->hChrFilterPos,
+                                              c->hChrFilterSize, c->chrDstW, c->chrSrcW))
+                    c->hcScale = ff_hscale12to15_1_id_avx2;
+                else if (c->hChrFilterSize == 4)
                     c->hcScale = ff_hscale12to15_4_avx2;
                 else if (c->hChrFilterSize == 8)
-                    c->hcScale = ff_hscale12to15_8_avx2;
+                    c->hcScale = is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                             8, c->chrDstW, c->chrSrcW)
+                                     ? ff_hscale12to15_8_half_avx2
+                                     : ff_hscale12to15_8_avx2;
+                else if (c->hChrFilterSize == 12 &&
+                         is_hscale_half_const_filter(c->hChrFilter, c->hChrFilterPos,
+                                                     12, c->chrDstW, c->chrSrcW))
+                    c->hcScale = ff_hscale12to15_12_half_avx2;
+                else if ((c->hChrFilterSize & 3) == 0 && c->hChrFilterSize > 8)
+                    c->hcScale = ff_hscale12to15_X4_avx2;
             }
         }
         if (c->dstBpc == 8 && !c->use_mmx_vfilter)
@@ -910,6 +1053,19 @@ switch(c->dstBpc){ \
             case_rgb(rgba,  RGBA,  avx2);
             case_rgb(abgr,  ABGR,  avx2);
             case_rgb(argb,  ARGB,  avx2);
+#if HAVE_AVX2_EXTERNAL
+            case AV_PIX_FMT_P010LE:
+                c->lumToYV12 = ff_p010LEToY_avx2;
+                c->chrToYV12 = ff_p010LEToUV_avx2;
+                break;
+            case AV_PIX_FMT_P012LE:
+                c->lumToYV12 = ff_p012LEToY_avx2;
+                c->chrToYV12 = ff_p012LEToUV_avx2;
+                break;
+            case AV_PIX_FMT_P016LE:
+                c->chrToYV12 = ff_p016LEToUV_avx2;
+                break;
+#endif
             }
         if (!(c->opts.flags & SWS_ACCURATE_RND)) // FIXME
         switch (c->opts.dst_format) {

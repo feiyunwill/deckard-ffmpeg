@@ -1243,10 +1243,102 @@ planar_rgb_uv_all_fn_decl
 planer_rgbxx_a_fn_decl rgbf32, 32, 1
 
 %if HAVE_AVX2_EXTERNAL
+SECTION_RODATA 32
+pb_deint_uv16: times 2 db 0,1, 4,5, 8,9, 12,13, 2,3, 6,7, 10,11, 14,15
+SECTION .text
+
+%macro P01X_TO_Y_AVX2 2 ; %1 = name (p010/p012), %2 = shift (6/4)
+INIT_YMM avx2
+cglobal %1LEToY, 5, 6, 1, dst, src, u1, u2, w, x
+    movsxd          wq, wd
+    xor             xq, xq
+    lea            u1q, [wq - 16]
+    cmp             xq, u1q
+    jg .tail8
+.loop16:
+    vmovdqu         m0, [srcq + xq*2]
+    vpsrlw          m0, m0, %2
+    vmovdqu [dstq + xq*2], m0
+    add             xq, 16
+    cmp             xq, u1q
+    jle .loop16
+.tail8:
+    lea            u1q, [xq + 8]
+    cmp            u1q, wq
+    jg .tail1
+    vmovdqu        xm0, [srcq + xq*2]
+    vpsrlw         xm0, xm0, %2
+    vmovdqu [dstq + xq*2], xm0
+    add             xq, 8
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    movzx          u1d, word [srcq + xq*2]
+    shr            u1d, %2
+    mov  [dstq + xq*2], u1w
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endmacro
+
+%macro P01X_TO_UV_AVX2 2 ; %1 = name (p010/p012/p016), %2 = shift (6/4/0)
+INIT_YMM avx2
+cglobal %1LEToUV, 6, 8, 5, dstU, dstV, u0, src1, src2, w, x, end
+    movsxd          wq, wd
+    xor             xq, xq
+    lea           endq, [wq - 16]
+    cmp             xq, endq
+    jg .tail1
+    vmovdqa         m4, [pb_deint_uv16]
+.loop16:
+    vmovdqu         m0, [src1q + xq*4]
+    vmovdqu         m1, [src1q + xq*4 + 32]
+    vpshufb         m0, m0, m4
+    vpshufb         m1, m1, m4
+    vpunpcklqdq     m2, m0, m1
+    vpunpckhqdq     m3, m0, m1
+    vpermq          m2, m2, 0xD8
+    vpermq          m3, m3, 0xD8
+%if %2 > 0
+    vpsrlw          m2, m2, %2
+    vpsrlw          m3, m3, %2
+%endif
+    vmovdqu [dstUq + xq*2], m2
+    vmovdqu [dstVq + xq*2], m3
+    add             xq, 16
+    cmp             xq, endq
+    jle .loop16
+.tail1:
+    cmp             xq, wq
+    jge .end
+.tail1_loop:
+    movzx          u0d, word [src1q + xq*4]
+    movzx         endd, word [src1q + xq*4 + 2]
+%if %2 > 0
+    shr            u0d, %2
+    shr           endd, %2
+%endif
+    mov [dstUq + xq*2], u0w
+    mov [dstVq + xq*2], endw
+    inc             xq
+    cmp             xq, wq
+    jl .tail1_loop
+.end:
+    RET
+%endmacro
+
 INIT_YMM avx2
 planar_rgb_y_all_fn_decl
 planar_rgb_uv_all_fn_decl
 planar_rgb_a_all_fn_decl
+P01X_TO_Y_AVX2  p010, 6
+P01X_TO_Y_AVX2  p012, 4
+P01X_TO_UV_AVX2 p010, 6
+P01X_TO_UV_AVX2 p012, 4
+P01X_TO_UV_AVX2 p016, 0
 %endif
 
 %endif ; ARCH_X86_64
