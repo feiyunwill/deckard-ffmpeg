@@ -189,6 +189,7 @@ typedef struct MOVStreamContext {
     unsigned int tts_count;
     unsigned int tts_allocated_size;
     MOVTimeToSample *tts_data;
+    int tts_is_flat;
     unsigned int stts_count;
     unsigned int stts_allocated_size;
     MOVStts *stts_data;
@@ -199,6 +200,7 @@ typedef struct MOVStreamContext {
     MOVCtts *ctts_data;
     unsigned int stsc_count;
     MOVStsc *stsc_data;
+    int64_t *stsc_first_sample;
     unsigned int stsc_index;
     int stsc_sample;
     unsigned int stps_count;

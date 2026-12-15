@@ -654,6 +654,11 @@ decode_coding_unit:
     if (ret < 0)
         return ret;
 
+    if (avctx->skip_frame >= AVDISCARD_ALL && !ctx->act) {
+        ff_thread_finish_setup(avctx);
+        return avpkt->size;
+    }
+
     if (first_field) {
         if ((ret = ff_thread_get_buffer(avctx, picture, 0)) < 0)
             return ret;
@@ -739,5 +744,6 @@ const FFCodec ff_dnxhd_decoder = {
     FF_CODEC_DECODE_CB(dnxhd_decode_frame),
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
                       AV_CODEC_CAP_SLICE_THREADS,
+    .caps_internal  = FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM,
     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_dnxhd_profiles),
 };

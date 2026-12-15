@@ -1650,6 +1650,9 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
         ff_progress_frame_await(&s->s.refs[ref], INT_MAX);
         ff_cbs_fragment_reset(&s->current_frag);
 
+        if (avctx->skip_frame >= AVDISCARD_ALL)
+            return pkt->size;
+
         if ((ret = av_frame_ref(frame, s->s.refs[ref].f)) < 0)
             return ret;
         frame->pts     = pkt->pts;
@@ -1659,6 +1662,11 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
         else
             frame->flags &= ~AV_FRAME_FLAG_DISCARD;
         *got_frame = 1;
+        return pkt->size;
+    }
+    if (avctx->skip_frame >= AVDISCARD_ALL) {
+        ff_thread_finish_setup(avctx);
+        ff_cbs_fragment_reset(&s->current_frag);
         return pkt->size;
     }
     data += ret;
@@ -1968,6 +1976,7 @@ const FFCodec ff_vp9_decoder = {
     FF_CODEC_DECODE_CB(vp9_decode_frame),
     .p.capabilities        = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS | AV_CODEC_CAP_SLICE_THREADS,
     .caps_internal         = FF_CODEC_CAP_INIT_CLEANUP |
+                             FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
                              FF_CODEC_CAP_SLICE_THREAD_HAS_MF |
                              FF_CODEC_CAP_USES_PROGRESSFRAMES,
     .flush                 = vp9_decode_flush,

@@ -588,6 +588,24 @@ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
             int nb_spans = 0, kept_bytes = 0, all_kept = 1;
             AVPacket *owned;
 
+            if (c->skip_frame >= AVDISCARD_ALL) {
+                if (!dav1d->has_seq_hdr || c->pix_fmt == AV_PIX_FMT_NONE ||
+                    !c->width || !c->height) {
+                    Dav1dSequenceHeader seq;
+                    if (dav1d_parse_sequence_header(&seq, pkt->data, pkt->size) == 0) {
+                        dav1d->seq_hdr = seq;
+                        dav1d->has_seq_hdr = 1;
+                        libdav1d_init_params(c, &seq);
+                        ff_set_dimensions(c, seq.max_width, seq.max_height);
+                    }
+                }
+                if (dav1d->has_seq_hdr && c->pix_fmt != AV_PIX_FMT_NONE &&
+                    c->width > 0 && c->height > 0) {
+                    av_packet_unref(pkt);
+                    return AVERROR(EAGAIN);
+                }
+            }
+
             if (libdav1d_plan_skip(dav1d, c, pkt, spans, FF_ARRAY_ELEMS(spans),
                                    &nb_spans, &kept_bytes, &all_kept) == 0 &&
                 kept_bytes == 0) {
@@ -929,6 +947,7 @@ const FFCodec ff_libdav1d_decoder = {
     FF_CODEC_RECEIVE_FRAME_CB(libdav1d_receive_frame),
     .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_OTHER_THREADS,
     .caps_internal  = FF_CODEC_CAP_SETS_FRAME_PROPS |
+                      FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
                       FF_CODEC_CAP_AUTO_THREADS,
     .p.priv_class   = &libdav1d_class,
     .p.wrapper_name = "libdav1d",

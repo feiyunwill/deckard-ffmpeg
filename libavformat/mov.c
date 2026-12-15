@@ -5080,6 +5080,39 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
     if (!sc->sample_count || sc->sample_count >= UINT_MAX / sizeof(*sc->tts_data))
         return -1;
 
+    if (!ctts && stts) {
+        /* Preserve compact RLE runs instead of expanding 1-entry stts into
+         * sample_count individual structs (saves megabytes on long streams). */
+        const unsigned int sample_count = sc->sample_count;
+        MOVTimeToSample *tts_data = av_fast_realloc(NULL, &sc->tts_allocated_size,
+                                                    FFMAX(sc->stts_count, 1U) * sizeof(*sc->tts_data));
+        unsigned int out = 0, total = 0;
+        int all_one = 1;
+        if (!tts_data)
+            return -1;
+        sc->tts_data = tts_data;
+        for (unsigned int i = 0; i < sc->stts_count && total < sample_count; i++) {
+            unsigned int n = FFMIN((unsigned int)sc->stts_data[i].count, sample_count - total);
+            if (!n)
+                continue;
+            tts_data[out].count    = n;
+            tts_data[out].duration = sc->stts_data[i].duration;
+            tts_data[out].offset   = 0;
+            if (n != 1)
+                all_one = 0;
+            out++;
+            total += n;
+        }
+        sc->tts_count = out;
+        sc->tts_is_flat = (all_one && out == sample_count);
+        sc->ctts_count = 0;
+        av_freep(&sc->ctts_data);
+        sc->ctts_allocated_size = 0;
+        av_freep(&sc->stts_data);
+        sc->stts_allocated_size = 0;
+        return 0;
+    }
+
     if (ctts && stts && sc->stts_count == 1) {
         /* Common CFR MP4 fast path: fuse ctts + single-entry stts into one cache pass */
         const unsigned int sample_count = sc->sample_count;
@@ -5123,6 +5156,7 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
         if (done * sizeof(*tts_data) < sc->tts_allocated_size)
             memset(tts_data + done, 0, sc->tts_allocated_size - done * sizeof(*tts_data));
         sc->tts_count = done;
+        sc->tts_is_flat = 1;
         av_freep(&sc->ctts_data);
         sc->ctts_allocated_size = 0;
         av_freep(&sc->stts_data);
@@ -5199,6 +5233,7 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
         }
         sc->stts_count = 0;
     }
+    sc->tts_is_flat = (sc->tts_data != NULL);
     av_freep(&sc->stts_data);
     sc->stts_allocated_size = 0;
 
@@ -5651,6 +5686,7 @@ static void mov_update_sample_durations(MOVContext *mov, AVStream *st)
     sc->tts_data = tts_data;
     sc->tts_count = count;
     sc->tts_allocated_size = count * sizeof(*tts_data);
+    sc->tts_is_flat = 1;
     tts_data = NULL;
 
 fail:
@@ -5944,6 +5980,10 @@ static int mov_read_trak(MOVContext *c, AVIOContext *pb, MOVAtom atom)
                 continue;
             stts_constant = 0;
         }
+        if (stts_constant && sc->tts_count > 1 &&
+            sc->tts_data[sc->tts_count - 1].count > 1 &&
+            sc->tts_data[sc->tts_count - 1].duration != sc->tts_data[0].duration)
+            stts_constant = 0;
         if (stts_constant)
             av_reduce(&st->r_frame_rate.num, &st->r_frame_rate.den,
                       sc->time_scale, sc->tts_data[0].duration, INT_MAX);
@@ -6641,12 +6681,36 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         return AVERROR(ENOMEM);
     sti->index_entries= new_entries;
 
+    if (sc->tts_data && !sc->tts_is_flat && sti->nb_index_entries > 0) {
+        /* Hybrid moov + moof stream: expand RLE tts_data to 1-1 before trun insertion */
+        MOVTimeToSample *flat = av_malloc_array(sti->nb_index_entries, sizeof(*flat));
+        unsigned int out = 0;
+        if (!flat)
+            return AVERROR(ENOMEM);
+        for (unsigned int ti = 0; ti < sc->tts_count && out < (unsigned int)sti->nb_index_entries; ti++) {
+            unsigned int n = FFMIN((unsigned int)sc->tts_data[ti].count,
+                                   (unsigned int)sti->nb_index_entries - out);
+            for (unsigned int j = 0; j < n; j++) {
+                flat[out].count    = 1;
+                flat[out].duration = sc->tts_data[ti].duration;
+                flat[out].offset   = sc->tts_data[ti].offset;
+                out++;
+            }
+        }
+        av_freep(&sc->tts_data);
+        sc->tts_data = flat;
+        sc->tts_count = out;
+        sc->tts_allocated_size = sti->nb_index_entries * sizeof(*flat);
+        sc->tts_is_flat = 1;
+    }
+
     requested_size = (sti->nb_index_entries + entries) * sizeof(*sc->tts_data);
     tts_data = av_fast_realloc(sc->tts_data, &sc->tts_allocated_size,
                                 requested_size);
     if (!tts_data)
         return AVERROR(ENOMEM);
     sc->tts_data = tts_data;
+    sc->tts_is_flat = 1;
 
     // In case there were samples without time to sample entries, ensure they get
     // zero valued entries. This ensures clips which mix boxes with and
@@ -11131,6 +11195,7 @@ static void mov_free_stream_context(AVFormatContext *s, AVStream *st)
     sc->pb = NULL;
     av_freep(&sc->chunk_offsets);
     av_freep(&sc->stsc_data);
+    av_freep(&sc->stsc_first_sample);
     av_freep(&sc->sample_sizes);
     av_freep(&sc->keyframes);
     av_freep(&sc->ctts_data);
@@ -13308,13 +13373,16 @@ static int mov_seek_fragment(AVFormatContext *s, AVStream *st, int64_t timestamp
 
 static int is_open_key_sample(const MOVStreamContext *sc, int sample)
 {
-    // TODO: a bisect search would scale much better
-    for (int i = 0; i < sc->open_key_samples_count; i++) {
-        const int oks = sc->open_key_samples[i];
+    int lo = 0, hi = sc->open_key_samples_count - 1;
+    while (lo <= hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        int oks = sc->open_key_samples[mid];
         if (oks == sample)
             return 1;
-        if (oks > sample) /* list is monotically increasing so we can stop early */
-            break;
+        if (oks < sample)
+            lo = mid + 1;
+        else
+            hi = mid - 1;
     }
     return 0;
 }
@@ -13394,21 +13462,58 @@ static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp, 
     mov_current_sample_set(sc, sample);
     av_log(s, AV_LOG_TRACE, "stream %d, found sample %d\n", st->index, sc->current_sample);
     /* adjust time to sample index */
-    if (sc->tts_data) {
-        time_sample = 0;
-        for (i = 0; i < sc->tts_count; i++) {
-            int next = time_sample + sc->tts_data[i].count;
-            if (next > sc->current_sample) {
-                sc->tts_index = i;
-                sc->tts_sample = sc->current_sample - time_sample;
-                break;
+    if (sc->tts_data && sc->tts_count) {
+        if (sc->tts_is_flat && sc->current_sample >= 0 &&
+            (unsigned int)sc->current_sample < sc->tts_count) {
+            sc->tts_index  = sc->current_sample;
+            sc->tts_sample = 0;
+        } else if (sc->tts_count == 1 && sc->current_sample >= 0 &&
+                   (unsigned int)sc->current_sample < sc->tts_data[0].count) {
+            sc->tts_index  = 0;
+            sc->tts_sample = sc->current_sample;
+        } else {
+            time_sample = 0;
+            for (i = 0; i < sc->tts_count; i++) {
+                int next = time_sample + sc->tts_data[i].count;
+                if (next > sc->current_sample) {
+                    sc->tts_index = i;
+                    sc->tts_sample = sc->current_sample - time_sample;
+                    break;
+                }
+                time_sample = next;
             }
-            time_sample = next;
         }
     }
 
     /* adjust stsd index */
-    if (sc->chunk_count) {
+    if (sc->chunk_count && sc->stsc_count) {
+        if (sc->stsc_count > 16) {
+            if (!sc->stsc_first_sample) {
+                sc->stsc_first_sample = av_malloc_array(sc->stsc_count, sizeof(*sc->stsc_first_sample));
+                if (sc->stsc_first_sample) {
+                    int64_t acc = 0;
+                    for (i = 0; i < sc->stsc_count; i++) {
+                        sc->stsc_first_sample[i] = acc;
+                        acc += mov_get_stsc_samples(sc, i);
+                    }
+                }
+            }
+            if (sc->stsc_first_sample && sc->current_sample >= 0) {
+                unsigned int lo = 0, hi = sc->stsc_count - 1;
+                while (lo < hi) {
+                    unsigned int mid = lo + ((hi - lo + 1) >> 1);
+                    if (sc->stsc_first_sample[mid] <= sc->current_sample)
+                        lo = mid;
+                    else
+                        hi = mid - 1;
+                }
+                if (sc->current_sample < sc->stsc_first_sample[lo] + mov_get_stsc_samples(sc, lo)) {
+                    sc->stsc_index  = lo;
+                    sc->stsc_sample = (int)(sc->current_sample - sc->stsc_first_sample[lo]);
+                    return sample;
+                }
+            }
+        }
         time_sample = 0;
         for (i = 0; i < sc->stsc_count; i++) {
             int64_t next = time_sample + mov_get_stsc_samples(sc, i);
