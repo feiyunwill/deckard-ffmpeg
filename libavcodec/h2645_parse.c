@@ -556,6 +556,25 @@ int ff_h2645_packet_split(H2645Packet *pkt, const uint8_t *buf, int length,
             bytestream2_skip(&bc, nal_length_size);
 
             next_avc = bytestream2_tell(&bc) + extract_length;
+
+            if ((flags & H2645_FLAG_SKIP_NONREF) && extract_length >= 1) {
+                uint8_t b0 = bc.buffer[0];
+                if (codec_id == AV_CODEC_ID_H264) {
+                    int nt = b0 & 0x1f;
+                    if ((b0 & 0x60) == 0 && nt >= 1 && nt <= 5) {
+                        bytestream2_skip(&bc, extract_length);
+                        continue;
+                    }
+                } else if (codec_id == AV_CODEC_ID_HEVC && extract_length >= 2) {
+                    int nt = (b0 >> 1) & 0x3f;
+                    if (nt == HEVC_NAL_TRAIL_N || nt == HEVC_NAL_TSA_N ||
+                        nt == HEVC_NAL_STSA_N  || nt == HEVC_NAL_RADL_N ||
+                        nt == HEVC_NAL_RASL_N) {
+                        bytestream2_skip(&bc, extract_length);
+                        continue;
+                    }
+                }
+            }
         } else {
             int buf_index;
 

@@ -97,6 +97,7 @@ enum {
     H2645_FLAG_IS_NALFF =         (1 << 0),
     H2645_FLAG_SMALL_PADDING =    (1 << 1),
     H2645_FLAG_USE_REF =          (1 << 2),
+    H2645_FLAG_SKIP_NONREF =      (1 << 3),
 };
 
 /**

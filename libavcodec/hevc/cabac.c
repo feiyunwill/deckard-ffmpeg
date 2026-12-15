@@ -938,17 +938,65 @@ static av_always_inline int coeff_abs_level_greater2_flag_decode(HEVCLocalContex
     return GET_CABAC(COEFF_ABS_LEVEL_GREATER2_FLAG_OFFSET + inc);
 }
 
+/* Exact ceil(2^39 / d) for d = c->range in [256, 510].
+ * For y = x >> 17 < d * 65536 (n <= 16), ((uint64_t)y * inv_range[d-256]) >> 39
+ * equals floor(x / (d << 17)) with mathematically zero rounding error. */
+static const uint32_t hevc_cabac_inv_range[256] = {
+    2147483648U, 2139127681U, 2130836488U, 2122609321U, 2114445439U, 2106344115U, 2098304634U, 2090326289U,
+    2082408386U, 2074550242U, 2066751181U, 2059010539U, 2051327664U, 2043701911U, 2036132645U, 2028619240U,
+    2021161081U, 2013757561U, 2006408080U, 1999112051U, 1991868891U, 1984678029U, 1977538899U, 1970450946U,
+    1963413622U, 1956426384U, 1949488702U, 1942600050U, 1935759909U, 1928967769U, 1922223126U, 1915525484U,
+    1908874354U, 1902269253U, 1895709704U, 1889195237U, 1882725391U, 1876299707U, 1869917735U, 1863579031U,
+    1857283156U, 1851029677U, 1844818168U, 1838648207U, 1832519380U, 1826431276U, 1820383490U, 1814375624U,
+    1808407283U, 1802478079U, 1796587628U, 1790735551U, 1784921474U, 1779145029U, 1773405852U, 1767703582U,
+    1762037866U, 1756408352U, 1750814694U, 1745256553U, 1739733589U, 1734245470U, 1728791868U, 1723372458U,
+    1717986919U, 1712634935U, 1707316193U, 1702030384U, 1696777204U, 1691556351U, 1686367528U, 1681210441U,
+    1676084799U, 1670990316U, 1665926709U, 1660893698U, 1655891006U, 1650918361U, 1645975491U, 1641062132U,
+    1636178018U, 1631322890U, 1626496491U, 1621698567U, 1616928865U, 1612187138U, 1607473141U, 1602786630U,
+    1598127366U, 1593495113U, 1588889636U, 1584310703U, 1579758086U, 1575231559U, 1570730897U, 1566255881U,
+    1561806290U, 1557381910U, 1552982526U, 1548607927U, 1544257905U, 1539932252U, 1535630766U, 1531353243U,
+    1527099484U, 1522869291U, 1518662470U, 1514478827U, 1510318171U, 1506180313U, 1502065066U, 1497972245U,
+    1493901669U, 1489853155U, 1485826525U, 1481821601U, 1477838210U, 1473876177U, 1469935332U, 1466015504U,
+    1462116527U, 1458238234U, 1454380461U, 1450543045U, 1446725827U, 1442928646U, 1439151346U, 1435393770U,
+    1431655766U, 1427937179U, 1424237860U, 1420557659U, 1416896428U, 1413254021U, 1409630293U, 1406025100U,
+    1402438301U, 1398869756U, 1395319325U, 1391786871U, 1388272258U, 1384775350U, 1381296015U, 1377834121U,
+    1374389535U, 1370962130U, 1367551776U, 1364158348U, 1360781718U, 1357421763U, 1354078360U, 1350751386U,
+    1347440721U, 1344146245U, 1340867839U, 1337605387U, 1334358772U, 1331127879U, 1327912594U, 1324712805U,
+    1321528399U, 1318359266U, 1315205297U, 1312066382U, 1308942415U, 1305833288U, 1302738896U, 1299659135U,
+    1296593901U, 1293543092U, 1290506606U, 1287484342U, 1284476201U, 1281482084U, 1278501893U, 1275535532U,
+    1272582903U, 1269643912U, 1266718466U, 1263806469U, 1260907831U, 1258022458U, 1255150261U, 1252291148U,
+    1249445032U, 1246611823U, 1243791435U, 1240983779U, 1238188771U, 1235406324U, 1232636355U, 1229878779U,
+    1227133514U, 1224400477U, 1221679587U, 1218970763U, 1216273925U, 1213588994U, 1210915890U, 1208254537U,
+    1205604856U, 1202966770U, 1200340205U, 1197725085U, 1195121335U, 1192528881U, 1189947650U, 1187377568U,
+    1184818565U, 1182270568U, 1179733507U, 1177207311U, 1174691911U, 1172187237U, 1169693222U, 1167209796U,
+    1164736894U, 1162274448U, 1159822393U, 1157380661U, 1154949189U, 1152527912U, 1150116766U, 1147715687U,
+    1145324613U, 1142943481U, 1140572228U, 1138210795U, 1135859120U, 1133517143U, 1131184803U, 1128862041U,
+    1126548799U, 1124245019U, 1121950641U, 1119665609U, 1117389866U, 1115123355U, 1112866021U, 1110617806U,
+    1108378658U, 1106148519U, 1103927338U, 1101715058U, 1099511628U, 1097316994U, 1095131104U, 1092953905U,
+    1090785346U, 1088625375U, 1086473941U, 1084330994U, 1082196485U, 1080070362U, 1077952577U, 1075843081U,
+};
+
+static av_always_inline uint32_t cabac_div_range(uint64_t x, int range, int n)
+{
+    if (n <= 16 && (unsigned)(range - 256) <= 255U) {
+        uint64_t y = x >> (CABAC_BITS + 1);
+        return (uint32_t)((y * hevc_cabac_inv_range[range - 256]) >> 39);
+    }
+    return (uint32_t)(x / ((uint64_t)range << (CABAC_BITS + 1)));
+}
+
 /* a run of bypass bins is the quotient of the offset by range << 17 */
-static int cabac_bypass_bits(CABACContext *c, int n)
+static av_always_inline int cabac_bypass_bits(CABACContext *c, int n)
 {
     int avail = CABAC_BITS - ff_ctz(c->low);
-    uint64_t x, r = (uint64_t)c->range << (CABAC_BITS + 1);
+    int range = c->range;
+    uint64_t x, r = (uint64_t)range << (CABAC_BITS + 1);
     const uint8_t *bytestream = c->bytestream;
 
     if (n < avail) {
         x = (uint64_t)c->low << n;
     } else {
-        int fill = (bytestream[0] << 9) + (bytestream[1] << 1) - CABAC_MASK;
+        int fill = (int)(AV_RB16(bytestream) << 1) - CABAC_MASK;
 
         x = (uint64_t)((((int64_t)c->low << avail) + fill)) << (n - avail);
 #if !UNCHECKED_BITSTREAM_READER
@@ -958,9 +1006,10 @@ static int cabac_bypass_bits(CABACContext *c, int n)
     }
 
     if (x < r << n) {
-        c->low = x % r;
+        uint32_t q = cabac_div_range(x, range, n);
+        c->low = (int)(x - (uint64_t)q * r);
         c->bytestream = bytestream;
-        return x / r;
+        return q;
     } else {
         int ret = 0;
 
@@ -971,14 +1020,15 @@ static int cabac_bypass_bits(CABACContext *c, int n)
 }
 
 /* leading ones of the quotient, consumed only up to the first zero */
-static int cabac_unary_prefix(CABACContext *c, int max)
+static av_always_inline int cabac_unary_prefix(CABACContext *c, int max)
 {
     int prefix = 0;
 
     while (prefix < max) {
         int avail = CABAC_BITS - ff_ctz(c->low);
         int n = FFMIN(avail - 1, max - prefix);
-        uint64_t r = (uint64_t)c->range << (CABAC_BITS + 1);
+        int range = c->range;
+        uint64_t r = (uint64_t)range << (CABAC_BITS + 1);
         uint64_t x = (uint64_t)c->low << n;
         int q, t;
 
@@ -989,16 +1039,16 @@ static int cabac_unary_prefix(CABACContext *c, int max)
             continue;
         }
 
-        q = x / r;
+        q = cabac_div_range(x, range, n);
         t = ~q & ((1 << n) - 1);
         if (t) {
             int p = n - 1 - av_log2(t);
             int k = n - (p + 1);
 
-            c->low = (x >> k) - ((uint64_t)(q >> k) * r);
+            c->low = (int)((x >> k) - ((uint64_t)(q >> k) * r));
             return prefix + p;
         }
-        c->low = x - (uint64_t)q * r;
+        c->low = (int)(x - (uint64_t)q * r);
         prefix += n;
     }
     return prefix;

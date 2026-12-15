@@ -662,7 +662,10 @@ static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
     }
 
     ret = ff_h2645_packet_split(&h->pkt, buf, buf_size, avctx, h->nal_length_size,
-                                avctx->codec_id, !!h->is_avc * H2645_FLAG_IS_NALFF);
+                                avctx->codec_id,
+                                (!!h->is_avc * H2645_FLAG_IS_NALFF) |
+                                ((h->is_avc && avctx->skip_frame >= AVDISCARD_NONREF &&
+                                  avctx->skip_frame < AVDISCARD_ALL) ? H2645_FLAG_SKIP_NONREF : 0));
     if (ret < 0) {
         av_log(avctx, AV_LOG_ERROR,
                "Error splitting the input into NAL units.\n");

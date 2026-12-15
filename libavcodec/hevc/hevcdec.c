@@ -125,7 +125,7 @@ static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
 
     l->cbf_luma = av_malloc_array(sps->min_tb_width, sps->min_tb_height);
     l->tab_ipm  = av_mallocz(min_pu_size);
-    l->is_pcm   = av_malloc_array(sps->min_pu_width + 1, sps->min_pu_height + 1);
+    l->is_pcm   = av_calloc(sps->min_pu_width + 1, sps->min_pu_height + 1);
     if (!l->tab_ipm || !l->cbf_luma || !l->is_pcm)
         goto fail;
 
@@ -758,35 +758,46 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
     return 0;
 }
 
-static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
+static int ensure_sw_arrays(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
 {
     int ret;
 
+    if (l->horizontal_bs)
+        return 0;
+
+    ret = pic_arrays_init(l, sps);
+    if (ret < 0)
+        return ret;
+
+    ff_hevc_pred_init(&s->hpc,     sps->bit_depth);
+    ff_hevc_dsp_init (&s->hevcdsp, sps->bit_depth);
+    ff_videodsp_init (&s->vdsp,    sps->bit_depth);
+    return 0;
+}
+
+static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
+{
     pic_arrays_free(l);
     av_refstruct_unref(&l->sps);
 
     if (!sps)
         return 0;
 
-    ret = pic_arrays_init(l, sps);
-    if (ret < 0)
-        goto fail;
-
     av_refstruct_unref(&s->vps);
-
-    ff_hevc_pred_init(&s->hpc,     sps->bit_depth);
-    ff_hevc_dsp_init (&s->hevcdsp, sps->bit_depth);
-    ff_videodsp_init (&s->vdsp,    sps->bit_depth);
 
     l->sps    = av_refstruct_ref_c(sps);
     s->vps    = av_refstruct_ref_c(sps->vps);
 
-    return 0;
+    if (!s->avctx->hwaccel && l != &s->layers[0]) {
+        int ret = ensure_sw_arrays(s, l, sps);
+        if (ret < 0) {
+            pic_arrays_free(l);
+            av_refstruct_unref(&l->sps);
+            return ret;
+        }
+    }
 
-fail:
-    pic_arrays_free(l);
-    av_refstruct_unref(&l->sps);
-    return ret;
+    return 0;
 }
 
 static int hls_slice_header(SliceHeader *sh, const HEVCContext *s, GetBitContext *gb)
@@ -3473,11 +3484,11 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
         }
     }
 
-    memset(l->horizontal_bs, 0, l->bs_width * l->bs_height);
-    memset(l->vertical_bs,   0, l->bs_width * l->bs_height);
-    memset(l->cbf_luma,      0, sps->min_tb_width * sps->min_tb_height);
-    memset(l->is_pcm,        0, (sps->min_pu_width + 1) * (sps->min_pu_height + 1));
-    memset(l->tab_slice_address, -1, pic_size_in_ctb * sizeof(*l->tab_slice_address));
+    if (!s->avctx->hwaccel) {
+        ret = ensure_sw_arrays(s, l, sps);
+        if (ret < 0)
+            return ret;
+    }
 
     if (IS_IDR(s))
         ff_hevc_clear_refs(l);
@@ -3598,6 +3609,17 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
 
     if (nal_idx >= s->finish_setup_nal_idx)
         ff_thread_finish_setup(s->avctx);
+
+    if (!s->avctx->hwaccel) {
+        if (s->avctx->skip_loop_filter < AVDISCARD_ALL) {
+            memset(l->horizontal_bs, 0, l->bs_width * l->bs_height);
+            memset(l->vertical_bs,   0, l->bs_width * l->bs_height);
+        }
+        memset(l->cbf_luma, 0, sps->min_tb_width * sps->min_tb_height);
+        if (sps->pcm_enabled || pps->transquant_bypass_enable_flag)
+            memset(l->is_pcm, 0, (sps->min_pu_width + 1) * (sps->min_pu_height + 1));
+        memset(l->tab_slice_address, -1, pic_size_in_ctb * sizeof(*l->tab_slice_address));
+    }
 
     return 0;
 
@@ -3954,6 +3976,9 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
 
     /* split the input packet into NAL units, so we know the upper bound on the
      * number of slices in the frame */
+    if (s->is_nalff && s->avctx->skip_frame >= AVDISCARD_NONREF &&
+        s->avctx->skip_frame < AVDISCARD_ALL)
+        flags |= H2645_FLAG_SKIP_NONREF;
     ret = ff_h2645_packet_split(&s->pkt, buf, length, s->avctx,
                                 s->nal_length_size, s->avctx->codec_id, flags);
     if (ret < 0) {
@@ -4175,8 +4200,8 @@ static int hevc_ref_frame(HEVCFrame *dst, const HEVCFrame *src)
     }
 
     dst->pps     = av_refstruct_ref_c(src->pps);
-    dst->tab_mvf = av_refstruct_ref(src->tab_mvf);
-    dst->rpl_tab = av_refstruct_ref(src->rpl_tab);
+    dst->tab_mvf = src->tab_mvf ? av_refstruct_ref(src->tab_mvf) : NULL;
+    dst->rpl_tab = src->rpl_tab ? av_refstruct_ref(src->rpl_tab) : NULL;
     dst->rpl = av_refstruct_ref(src->rpl);
     dst->nb_rpl_elems = src->nb_rpl_elems;
 
