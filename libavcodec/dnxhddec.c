@@ -24,9 +24,15 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config.h"
+#include "libavutil/cpu.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/pixdesc.h"
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+#include "libavutil/x86/cpu.h"
+#include "x86/simple_idct.h"
+#endif
 
 #include "avcodec.h"
 #include "blockdsp.h"
@@ -43,6 +49,8 @@ typedef struct RowContext {
     DECLARE_ALIGNED(32, int16_t, blocks)[12][64];
     int luma_scale[64];
     int chroma_scale[64];
+    int luma_add[64];
+    int chroma_add[64];
     GetBitContext gb;
     int last_dc[3];
     int last_qscale;
@@ -66,9 +74,12 @@ typedef struct DNXHDContext {
     int cur_field;                      ///< current interlaced field
     VLC ac_vlc, dc_vlc, run_vlc;
     IDCTDSPContext idsp;
+    void (*idct_put2)(uint8_t *dst0, uint8_t *dst1, ptrdiff_t line_size,
+                      int16_t *blk0, int16_t *blk1);
     uint8_t permutated_scantable[64];
     const CIDEntry *cid_table;
     int bit_depth; // 8, 10, 12 or 0 if not initialized at all.
+    int level_bias;
     int is_444;
     int alpha;
     int lla;
@@ -78,7 +89,7 @@ typedef struct DNXHDContext {
                             RowContext *row, int n);
 } DNXHDContext;
 
-#define DNXHD_VLC_BITS 9
+#define DNXHD_VLC_BITS 11
 #define DNXHD_DC_VLC_BITS 7
 
 static int dnxhd_decode_dct_block_8(const DNXHDContext *ctx,
@@ -181,6 +192,8 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
 {
     int i, cid, ret;
     int old_bit_depth = ctx->bit_depth, bitdepth;
+    int old_level_bias = ctx->level_bias;
+    int64_t old_cid = ctx->cid;
     uint64_t header_prefix;
     if (buf_size < 0x280) {
         av_log(ctx->avctx, AV_LOG_ERROR,
@@ -258,25 +271,37 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
             return AVERROR_INVALIDDATA;
         } else if (bitdepth == 10) {
             ctx->decode_dct_block = dnxhd_decode_dct_block_10_444;
+            ctx->level_bias = 32;
             ctx->pix_fmt = ctx->act ? AV_PIX_FMT_YUV444P10
                                     : AV_PIX_FMT_GBRP10;
         } else {
             ctx->decode_dct_block = dnxhd_decode_dct_block_12_444;
+            ctx->level_bias = 32;
             ctx->pix_fmt = ctx->act ? AV_PIX_FMT_YUV444P12
                                     : AV_PIX_FMT_GBRP12;
         }
     } else if (bitdepth == 12) {
         ctx->decode_dct_block = dnxhd_decode_dct_block_12;
+        ctx->level_bias = 8;
         ctx->pix_fmt = AV_PIX_FMT_YUV422P12;
     } else if (bitdepth == 10) {
-        if (ctx->avctx->profile == AV_PROFILE_DNXHR_HQX)
+        if (ctx->avctx->profile == AV_PROFILE_DNXHR_HQX) {
             ctx->decode_dct_block = dnxhd_decode_dct_block_10_444;
-        else
+            ctx->level_bias = 32;
+        } else {
             ctx->decode_dct_block = dnxhd_decode_dct_block_10;
+            ctx->level_bias = 8;
+        }
         ctx->pix_fmt = AV_PIX_FMT_YUV422P10;
     } else {
         ctx->decode_dct_block = dnxhd_decode_dct_block_8;
+        ctx->level_bias = 32;
         ctx->pix_fmt = AV_PIX_FMT_YUV422P;
+    }
+
+    if (ctx->level_bias != old_level_bias || ctx->cid != old_cid) {
+        for (i = 0; i < ctx->avctx->thread_count; i++)
+            ctx->rows[i].last_qscale = 0;
     }
 
     ctx->avctx->bits_per_raw_sample = ctx->bit_depth = bitdepth;
@@ -285,6 +310,20 @@ static int dnxhd_decode_header(DNXHDContext *ctx, AVFrame *frame,
         ff_idctdsp_init(&ctx->idsp, ctx->avctx);
         ff_permute_scantable(ctx->permutated_scantable, ff_zigzag_direct,
                              ctx->idsp.idct_permutation);
+        ctx->idct_put2 = NULL;
+#if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+        if (ctx->idsp.perm_type == FF_IDCT_PERM_TRANSPOSE &&
+            EXTERNAL_AVX2_FAST(av_get_cpu_flags())) {
+            if (ctx->bit_depth == 10 &&
+                (ctx->idsp.idct_put == ff_simple_idct10_put_avx ||
+                 ctx->idsp.idct_put == ff_simple_idct10_put_sse2))
+                ctx->idct_put2 = ff_simple_idct10_put2_avx2;
+            else if (ctx->bit_depth == 12 &&
+                     (ctx->idsp.idct_put == ff_simple_idct12_put_avx ||
+                      ctx->idsp.idct_put == ff_simple_idct12_put_sse2))
+                ctx->idct_put2 = ff_simple_idct12_put2_avx2;
+        }
+#endif
     }
 
     // make sure profile size constraints are respected
@@ -367,15 +406,15 @@ static av_always_inline int dnxhd_decode_dct_block(const DNXHDContext *ctx,
 {
     int i, j, index1, len, flags;
     int level, component, sign;
-    const int *scale;
-    const uint8_t *weight_matrix;
+    const int *scale, *add;
     const uint8_t *ac_info = ctx->cid_table->ac_info;
     int16_t *block = row->blocks[n];
     const int eob_index     = ctx->cid_table->eob_index;
     int ret = 0;
     OPEN_READER(bs, &row->gb);
 
-    ctx->bdsp.clear_block(block);
+    if (!ctx->idct_put2 || (ctx->avctx->flags & AV_CODEC_FLAG_GRAY))
+        ctx->bdsp.clear_block(block);
 
     if (!ctx->is_444) {
         if (n & 2) {
@@ -389,10 +428,10 @@ static av_always_inline int dnxhd_decode_dct_block(const DNXHDContext *ctx,
 
     if (component) {
         scale = row->chroma_scale;
-        weight_matrix = ctx->cid_table->chroma_weight;
+        add   = row->chroma_add;
     } else {
         scale = row->luma_scale;
-        weight_matrix = ctx->cid_table->luma_weight;
+        add   = row->luma_add;
     }
 
     UPDATE_CACHE(bs, &row->gb);
@@ -443,11 +482,7 @@ static av_always_inline int dnxhd_decode_dct_block(const DNXHDContext *ctx,
         }
 
         j      = ctx->permutated_scantable[i];
-        level *= scale[i];
-        level += scale[i] >> 1;
-        if (level_bias < 32 || weight_matrix[i] != level_bias)
-            level += level_bias; // 1<<(level_shift-1)
-        level >>= level_shift;
+        level  = (level * scale[i] + add[i]) >> level_shift;
 
         block[j] = (level ^ sign) - sign;
 
@@ -524,9 +559,16 @@ static int dnxhd_decode_macroblock(const DNXHDContext *ctx, RowContext *row,
     }
 
     if (qscale != row->last_qscale) {
+        const int bias = ctx->level_bias;
+        const uint8_t *lw = ctx->cid_table->luma_weight;
+        const uint8_t *cw = ctx->cid_table->chroma_weight;
         for (i = 0; i < 64; i++) {
-            row->luma_scale[i]   = qscale * ctx->cid_table->luma_weight[i];
-            row->chroma_scale[i] = qscale * ctx->cid_table->chroma_weight[i];
+            int ls = qscale * lw[i];
+            int cs = qscale * cw[i];
+            row->luma_scale[i]   = ls;
+            row->chroma_scale[i] = cs;
+            row->luma_add[i]     = (ls >> 1) + ((bias < 32 || lw[i] != bias) ? bias : 0);
+            row->chroma_add[i]   = (cs >> 1) + ((bias < 32 || cw[i] != bias) ? bias : 0);
         }
         row->last_qscale = qscale;
     }
@@ -557,7 +599,33 @@ static int dnxhd_decode_macroblock(const DNXHDContext *ctx, RowContext *row,
 
     dct_y_offset = interlaced_mb ? frame->linesize[0] : (dct_linesize_luma << 3);
     dct_x_offset = 8 << shift1;
-    if (!ctx->is_444) {
+    if (ctx->idct_put2 && !(ctx->avctx->flags & AV_CODEC_FLAG_GRAY)) {
+        if (!ctx->is_444) {
+            ctx->idct_put2(dest_y,                dest_y + dct_x_offset,
+                           dct_linesize_luma,     row->blocks[0], row->blocks[1]);
+            ctx->idct_put2(dest_y + dct_y_offset, dest_y + dct_y_offset + dct_x_offset,
+                           dct_linesize_luma,     row->blocks[4], row->blocks[5]);
+            dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
+            ctx->idct_put2(dest_u,                dest_u + dct_y_offset,
+                           dct_linesize_chroma,   row->blocks[2], row->blocks[6]);
+            ctx->idct_put2(dest_v,                dest_v + dct_y_offset,
+                           dct_linesize_chroma,   row->blocks[3], row->blocks[7]);
+        } else {
+            ctx->idct_put2(dest_y,                dest_y + dct_x_offset,
+                           dct_linesize_luma,     row->blocks[0], row->blocks[1]);
+            ctx->idct_put2(dest_y + dct_y_offset, dest_y + dct_y_offset + dct_x_offset,
+                           dct_linesize_luma,     row->blocks[6], row->blocks[7]);
+            dct_y_offset = interlaced_mb ? frame->linesize[1] : (dct_linesize_chroma << 3);
+            ctx->idct_put2(dest_u,                dest_u + dct_x_offset,
+                           dct_linesize_chroma,   row->blocks[2], row->blocks[3]);
+            ctx->idct_put2(dest_u + dct_y_offset, dest_u + dct_y_offset + dct_x_offset,
+                           dct_linesize_chroma,   row->blocks[8], row->blocks[9]);
+            ctx->idct_put2(dest_v,                dest_v + dct_x_offset,
+                           dct_linesize_chroma,   row->blocks[4], row->blocks[5]);
+            ctx->idct_put2(dest_v + dct_y_offset, dest_v + dct_y_offset + dct_x_offset,
+                           dct_linesize_chroma,   row->blocks[10], row->blocks[11]);
+        }
+    } else if (!ctx->is_444) {
         ctx->idsp.idct_put(dest_y,                               dct_linesize_luma, row->blocks[0]);
         ctx->idsp.idct_put(dest_y + dct_x_offset,                dct_linesize_luma, row->blocks[1]);
         ctx->idsp.idct_put(dest_y + dct_y_offset,                dct_linesize_luma, row->blocks[4]);
@@ -600,6 +668,8 @@ static int dnxhd_decode_row(AVCodecContext *avctx, void *data,
     RowContext *row = ctx->rows + threadnb;
     int x, ret;
 
+    if (ctx->idct_put2 && !(ctx->avctx->flags & AV_CODEC_FLAG_GRAY))
+        memset(row->blocks, 0, sizeof(row->blocks));
     row->last_dc[0] =
     row->last_dc[1] =
     row->last_dc[2] = 1 << (ctx->bit_depth + 2); // for levels +2^(bitdepth-1)

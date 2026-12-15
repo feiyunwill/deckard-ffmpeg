@@ -202,4 +202,211 @@ INIT_XMM avx
 idct_fn
 %endif
 
+%if HAVE_AVX2_EXTERNAL
+
+SECTION_RODATA 32
+
+align 32
+pw_2_y:         times 16 dw 2
+pw_1023_y:      times 16 dw 1023
+pw_4095_y:      times 16 dw 4095
+pd_round_12_y:  times 8 dd 1<<(12-1)
+pd_round_15_y:  times 8 dd 1<<(15-1)
+pd_round_19_y:  times 8 dd 1<<(19-1)
+w4_plus_w4_y:   times 8 dw 16384,  16384
+w4_min_w4_y:    times 8 dw 16384, -16384
+w2_plus_w6_y:   times 8 dw 21407,   8867
+w6_min_w2_y:    times 8 dw  8867, -21407
+w1_plus_w3_y:   times 8 dw 22725,  19265
+w3_min_w1_y:    times 8 dw 19265, -22725
+w7_plus_w3_y:   times 8 dw  4520,  19265
+w3_min_w7_y:    times 8 dw 19265,  -4520
+w1_plus_w5_y:   times 8 dw 22725,  12873
+w5_min_w1_y:    times 8 dw 12873, -22725
+w5_plus_w7_y:   times 8 dw 12873,   4520
+w7_min_w5_y:    times 8 dw  4520, -12873
+
+SECTION .text
+
+%macro LOAD_DUAL_BLK_YMM 2 ; reg_num, byte_off
+    vmovdqa     xm%1, [blk0q + %2]
+    vinserti128 m%1,  m%1, [blk1q + %2], 1
+%endmacro
+
+%macro SIDCT_EVEN_YMM 1 ; round_label (or "" for none)
+    SBUTTERFLY3 wd,  0,  1, 10, 13
+    SBUTTERFLY3 wd, 10, 13,  8, 12
+    pmaddwd     m4,  m0, [w4_min_w4_y]
+    pmaddwd     m5,  m1, [w4_min_w4_y]
+    pmaddwd     m0, [w4_plus_w4_y]
+    pmaddwd     m1, [w4_plus_w4_y]
+%ifnstr %1
+    vmovdqa     m14, [%1]
+    paddd       m0,  m14
+    paddd       m1,  m14
+    paddd       m4,  m14
+    paddd       m5,  m14
+%endif
+    pmaddwd     m2, m10, [w6_min_w2_y]
+    pmaddwd     m3, m13, [w6_min_w2_y]
+    pmaddwd     m8, m10, [w2_plus_w6_y]
+    pmaddwd     m9, m13, [w2_plus_w6_y]
+    psubd       m6,  m0,  m8
+    psubd       m7,  m1,  m9
+    paddd       m0,  m8
+    paddd       m1,  m9
+    paddd       m8,  m4,  m2
+    paddd       m9,  m5,  m3
+    psubd       m4,  m2
+    psubd       m5,  m3
+
+    mova [rsp+  0], m0
+    mova [rsp+ 32], m1
+    mova [rsp+ 64], m8
+    mova [rsp+ 96], m9
+    mova [rsp+128], m4
+    mova [rsp+160], m5
+    mova [rsp+192], m6
+    mova [rsp+224], m7
+%endmacro
+
+%macro SIDCT_ODD_SHPK_YMM 1 ; shift
+    SBUTTERFLY3 wd,  0,  1, 10,  8
+    pmaddwd     m2,  m0, [w3_min_w7_y]
+    pmaddwd     m3,  m1, [w3_min_w7_y]
+    pmaddwd     m4,  m0, [w5_min_w1_y]
+    pmaddwd     m5,  m1, [w5_min_w1_y]
+    pmaddwd     m6,  m0, [w7_min_w5_y]
+    pmaddwd     m7,  m1, [w7_min_w5_y]
+    pmaddwd     m0, [w1_plus_w3_y]
+    pmaddwd     m1, [w1_plus_w3_y]
+
+    SBUTTERFLY3 wd,  8,  9, 13, 11
+    pmaddwd     m10, m8, [w1_plus_w5_y]
+    pmaddwd     m11, m9, [w1_plus_w5_y]
+    pmaddwd     m12, m8, [w5_plus_w7_y]
+    pmaddwd     m13, m9, [w5_plus_w7_y]
+    psubd       m2,  m10
+    psubd       m3,  m11
+    paddd       m0,  m12
+    paddd       m1,  m13
+    pmaddwd     m12, m8, [w7_plus_w3_y]
+    pmaddwd     m13, m9, [w7_plus_w3_y]
+    pmaddwd     m8, [w3_min_w1_y]
+    pmaddwd     m9, [w3_min_w1_y]
+    paddd       m4,  m12
+    paddd       m5,  m13
+    paddd       m6,  m8
+    paddd       m7,  m9
+
+    mova        m8,  [rsp+  0]
+    mova        m9,  [rsp+ 32]
+    SUMSUB_SHPK m8,  m9,  m10, m11, m0,  m1,  %1
+    mova        m0,  [rsp+ 64]
+    mova        m1,  [rsp+ 96]
+    SUMSUB_SHPK m0,  m1,  m9,  m11, m2,  m3,  %1
+    mova        m1,  [rsp+128]
+    mova        m2,  [rsp+160]
+    SUMSUB_SHPK m1,  m2,  m11, m3,  m4,  m5,  %1
+    mova        m2,  [rsp+192]
+    mova        m3,  [rsp+224]
+    SUMSUB_SHPK m2,  m3,  m4,  m5,  m6,  m7,  %1
+%endmacro
+
+; Dual-block 256-bit AVX2 simple IDCT put (zeros blk0 & blk1 on exit)
+; %1=bitdepth, %2=row_round, %3=row_shift, %4=col_bias_w ("" or label),
+; %5=col_round ("" or label), %6=col_shift, %7=max_pix_label
+%macro SIMPLE_IDCT_PUT2_AVX2 7
+cglobal simple_idct%1_put2, 5, 6, 15, 384, out0, out1, lsize, blk0, blk1, lsize3
+    LOAD_DUAL_BLK_YMM 10,  0
+    LOAD_DUAL_BLK_YMM  8, 32
+    LOAD_DUAL_BLK_YMM 13, 64
+    LOAD_DUAL_BLK_YMM 12, 96
+    SIDCT_EVEN_YMM %2
+
+    LOAD_DUAL_BLK_YMM 10,  16
+    LOAD_DUAL_BLK_YMM  8,  48
+    LOAD_DUAL_BLK_YMM 13,  80
+    LOAD_DUAL_BLK_YMM 11, 112
+    SIDCT_ODD_SHPK_YMM %3
+
+    TRANSPOSE8x8W 8, 0, 1, 2, 4, 11, 9, 10, 3
+    mova [rsp+256], m0
+    mova [rsp+288], m2
+    mova [rsp+320], m11
+    mova [rsp+352], m10
+    SWAP 8, 10
+    SWAP 1, 8
+    SWAP 4, 13
+    SWAP 9, 12
+
+%ifnstr %4
+    paddw m10, [%4]
+%endif
+    SIDCT_EVEN_YMM %5
+
+    mova m10, [rsp+256]
+    mova m8,  [rsp+288]
+    mova m13, [rsp+320]
+    mova m11, [rsp+352]
+    SIDCT_ODD_SHPK_YMM %6
+
+    vpxor   m3, m3, m3
+    vmovdqa m5, [%7]
+    pmaxsw  m8,  m3
+    pmaxsw  m0,  m3
+    pmaxsw  m1,  m3
+    pmaxsw  m2,  m3
+    pmaxsw  m4,  m3
+    pmaxsw  m11, m3
+    pmaxsw  m9,  m3
+    pmaxsw  m10, m3
+    pminsw  m8,  m5
+    pminsw  m0,  m5
+    pminsw  m1,  m5
+    pminsw  m2,  m5
+    pminsw  m4,  m5
+    pminsw  m11, m5
+    pminsw  m9,  m5
+    pminsw  m10, m5
+
+    lea          lsize3q, [lsizeq * 3]
+    vmovdqu      [out0q],              xm8
+    vmovdqu      [out0q + lsizeq],     xm0
+    vmovdqu      [out0q + lsizeq * 2], xm1
+    vmovdqu      [out0q + lsize3q],    xm2
+    vextracti128 [out1q],              m8, 1
+    vextracti128 [out1q + lsizeq],     m0, 1
+    vextracti128 [out1q + lsizeq * 2], m1, 1
+    vextracti128 [out1q + lsize3q],    m2, 1
+
+    lea          out0q, [out0q + lsizeq * 4]
+    lea          out1q, [out1q + lsizeq * 4]
+    vmovdqu      [out0q],              xm4
+    vmovdqu      [out0q + lsizeq],     xm11
+    vmovdqu      [out0q + lsizeq * 2], xm9
+    vmovdqu      [out0q + lsize3q],    xm10
+    vextracti128 [out1q],              m4, 1
+    vextracti128 [out1q + lsizeq],     m11, 1
+    vextracti128 [out1q + lsizeq * 2], m9, 1
+    vextracti128 [out1q + lsize3q],    m10, 1
+
+    vpxor   m14, m14, m14
+    vmovdqa [blk0q +  0], m14
+    vmovdqa [blk0q + 32], m14
+    vmovdqa [blk0q + 64], m14
+    vmovdqa [blk0q + 96], m14
+    vmovdqa [blk1q +  0], m14
+    vmovdqa [blk1q + 32], m14
+    vmovdqa [blk1q + 64], m14
+    vmovdqa [blk1q + 96], m14
+    RET
+%endmacro
+
+INIT_YMM avx2
+SIMPLE_IDCT_PUT2_AVX2 10, pd_round_12_y, 12, "",     pd_round_19_y, 19, pw_1023_y
+SIMPLE_IDCT_PUT2_AVX2 12, pd_round_15_y, 15, pw_2_y, "",            16, pw_4095_y
+
+%endif ; HAVE_AVX2_EXTERNAL
+
 %endif
