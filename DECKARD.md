@@ -106,11 +106,27 @@ Baselines: **Official LGPL FFmpeg 8.1** (`avcodec-62`) and **Stock MSVC `-O2` FF
 | `4K YUV420P10LE -> 1080p BGRA` (half-chroma bicubic, `yuv2rgbx32_half_X`) | `15.52 ms` | `15.46 ms` | **`6.36 ms`** (`157.1 fps`) | **`2.43x`** / **`2.44x`** (`1.20x` vs BtbN GCC `7.61 ms`) |
 | `4K YUV420P10LE -> 1080p NV12` (bilinear, full AVX2) | `5.05 ms` *(corrupt + OOB)* | `5.05 ms` *(corrupt + OOB)* | **`2.93 ms`** (`341.3 fps`, `0` diffs, `0` OOB) | **`1.72x`** / **`1.72x`** + Fixed |
 
-### Binary Footprint, Parity & PE Hardening
+### Phase 4 Verified Benchmarks (`deckard-9.1-p4`, Real Footage & Cross-Platform CI)
 
-- **Total 6-DLL Footprint (`avcodec`, `avformat`, `avutil`, `swscale`, `swresample`, `avfilter`):** **`10.52 MiB` (`11,028,992 B`)** PGO-AGGRESSIVE (`11.71 MiB` Release no-PGO) vs Stock MSVC FFmpeg 9.1 `11.54 MiB` (`12,102,144 B`) — **`-8.9%` (`-1.02 MiB`)**, even with 35+ new AVX2/BMI2 kernels and legacy Flash Video decoders included.
-- **Bit-Exact Parity & `checkasm`:** **`8,553 / 8,553`** upstream FFmpeg `checkasm` tests passing (`yuv2yuvX_8_4_0_512_accurate_avx2 = 329.7 cyc` [`18.02x` vs C / `1.70x` vs upstream AVX], `yuv2nv12cX_4_512 = 1,028.1 cyc` [`15.49x` vs C], `prores_idct_put_12_avx2 = 223.4 cyc` [`7.50x` vs C]), `10/10` 3-way/4-way decoded frame FNV-64 hashes matching across FFmpeg 8.1, BtbN GCC 9.1, Stock MSVC 9.1, and `deckard-ffmpeg`, `5/5` end-to-end 4K `ffmpeg` scale SHA-256 pipelines (`-cpuflags 0` pure C vs full AVX2, including half-chroma BGRA), and `40/40` `libswscale` parity + canary overrun checks (vs `29/40` on official BtbN GCC 9.1 which has `290,059` UV pixel diffs on 4K -> 1080p NV12 and up to `151` OOB bytes).
-- **Public Real-Footage Corpus (Zero Synthetic Files):** `bench/run_public_bench.ps1` and `bench/run_public_bench.sh` download and SHA-256 verify 13 real public clips across 7 codecs (`H.264`, `HEVC 10-bit HDR10`, `AV1 10-bit HDR10`, `VP9 WebM`, `ProRes 422 HQ 10-bit`, `ProRes 4444 12-bit`, `DNxHR 12-bit`) and 3 resolutions (`1080p`, `4K`, `8K`) from `repo.jellyfin.org/test-videos/`, Wikimedia Commons, and `fate-suite.ffmpeg.org`, achieving `13/13` 3-way bit-exact FNV-64 pixel parity against official BtbN GCC 16.2.0 and Stock MSVC 9.1 (e.g. `18.4x` 4K H.264 cold open, `1.84x` native 8K60 AV1 HDR10 exact seek, `+48.4%` real-source 8K ProRes 4444 12-bit, and `1.47x–1.57x` E2E on real 4K HDR10 `ffmpeg` `swscale` pipelines with `0` byte diffs vs BtbN's `194,637` corrupted UV bytes on NV12).
+- **Apple Silicon (`macos-15` M1, ARM64 Clang `checkasm --bench`):**
+  - `prores_idct_put_10_neon`: `104.9 ns` (C) -> **`28.1 ns`** (**`3.67x`**)
+  - `prores_idct_put_12_neon`: `88.0 ns` (C) -> **`31.7 ns`** (**`2.78x`**; `29.9 ns` on repeat run)
+  - `P010LE` / `P012LE` / `P016LE` NEON `swscale` inputs: **3/3 bit-exact SHA-256 parity PASS**
+- **Linux x86_64 (`checkasm --bench`):**
+  - `hevc_idct_16x16_8` / `16x16_10`: `373.5` / `373.2` (AVX) -> **`219.3`** / **`219.9`** (AVX2, **`1.70x`** vs AVX, **`15.99x`** / **`16.21x`** vs C)
+  - `hevc_idct_32x32_8` / `32x32_10`: `2058.5` / `2052.4` (AVX) -> **`1238.1`** / **`1241.2`** (AVX2, **`1.66x`** / **`1.65x`** vs AVX, **`20.92x`** / **`20.55x`** vs C)
+- **Windows x64 Real Footage (`deckard-9.1-p4` PGO-AGGRESSIVE, exact FNV-64 across every clip):**
+  - **4K DNxHR HQX 10-bit:** `170.7 fps` (BtbN) / `240.0 fps` (`p3`) -> **`265.9 fps`** (**`+55.7%`** vs BtbN, **`+10.8%`** vs `p3`); 1T kernel CPU-time `19.1` -> **`21.5 cpu-fps`** (**`+12.6%`**)
+  - **4K DNxHR 4:4:4 10-bit:** `130.0 fps` (BtbN) / `140.1 fps` (`p3`) -> **`176.3 fps`** (**`+35.6%`** vs BtbN, **`+25.8%`** vs `p3`); 1T kernel CPU-time `11.9` -> **`14.2 cpu-fps`** (**`+19.4%`**)
+  - **FATE DNxHR HQX 12-bit:** `989.7 fps` (BtbN) -> **`1,093.5 fps`** (**`+10.5%`**)
+  - **1080p60 VP9 WebM (*Big Buck Bunny*):** 1T kernel CPU-time `186.4` -> **`200.0 cpu-fps`** (**`+7.3%`** vs BtbN, **`+5.2%`** vs `p3`), MT SW clean idle **`1,773.5 fps`** vs `1,548.5 fps` BtbN (**`+14.5%`**), D3D11VA Cold Open `3.21 -> 1.29 ms` (**`2.49x`**)
+  - **4K60 / 8K60 HEVC 10-bit HDR10 SW:** **`+3.3%`** / **`+1.7%`** 1T kernel CPU-fps over `p3` (FNV-64 exact)
+
+### Binary Footprint, Parity & PE Hardening (`deckard-9.1-p4`)
+
+- **Total 6-DLL Footprint (`avcodec`, `avformat`, `avutil`, `swscale`, `swresample`, `avfilter`):** **`10.11 MiB` (`10,599,424 B`, `avcodec-63.dll = 7,345,664 B`)** PGO-AGGRESSIVE vs Stock MSVC FFmpeg 9.1 `11.55 MiB` (`12,102,144 B`) — **`-12.5%` (`-1.44 MiB`)**, `-3.9%` vs `p3` (`10.52 MiB`), and `~8.8x` smaller than BtbN GCC, after pruning unused software `aac`/`mpeg4` encoders (`-377 KB`) and fixing the MSVC `/USEPROFILE,AGGRESSIVE` `vp9recon.c` `1.01 MB` stack-frame inlining blowup (`-294 KB`).
+- **Bit-Exact Parity & `checkasm`:** **3/3 GREEN CI** (`Windows x64`, `Linux x86_64`, `macOS Apple Silicon M1`), `40/40` `libswscale` parity + canary overrun checks (`0` diffs, `0` OOB vs `29/40` on official BtbN GCC 9.1 which has `290,059` UV pixel diffs on 4K -> 1080p NV12 and up to `151` OOB bytes), `5/5` x86 + `3/3` ARM64 end-to-end `ffmpeg` scale SHA-256 parity (`-cpuflags 0` pure C vs full SIMD), and `100%` bit-exact FNV-64 pixel hashes across the entire public & cinema corpus.
+- **Full Research Catalog & Empirical Rejections:** See [`RESEARCH.md`](RESEARCH.md) for all 28 first-principles findings, empirically disproved hypotheses, upstream bugs uncovered, and the open Phase 5 roadmap.
 - **Security & Reproducibility:** `0` local path or `.pdb` leaks (vs `228` in stock MSVC builds), `/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/Brepro=True`, zero `pgort140.dll` runtime dependency across all 10 emitted binaries.
 
 ---

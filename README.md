@@ -7,6 +7,7 @@
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/ (Daily Progress Log: https://deckardplayer.com/ffmpeg/progress/)
 - **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p4) (30 atomic optimization commits on top of upstream `release/9.1` `0cad0744d7`)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
+- **Complete Research Catalog (28 Findings, Killed Hypotheses & Roadmap):** [`RESEARCH.md`](RESEARCH.md)
 - **Real-Footage Public Repro Suite (zero synthetic files, zero private media):** [`bench/run_public_bench.ps1`](bench/run_public_bench.ps1) (Win64) · [`bench/run_public_bench.sh`](bench/run_public_bench.sh) (Linux/macOS) · [`bench/README.md`](bench/README.md)
 - **Standalone Upstreamable Bug-Fix Patch (`ff_yuv2nv{12,21}cX_avx2`):** [`patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch`](patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch)
 - **Full Diff vs Upstream FFmpeg 9.1:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
@@ -138,24 +139,41 @@ Anyone can reproduce these exact numbers on the exact same legally public, SHA-2
 - `4K10 -> 1080p BGRA (half bicubic)`: BtbN `707.7 ms` *(MMXEXT differs from C by `4.16M` bytes)* -> Deckard **`479.8 ms`** (**`0` diffs vs C, `1.47x` E2E**)
 - `4K10 -> 1080p P010LE (bicubic)` / `4K BGRA (full bilinear)`: **`1.55x`** / **`1.57x`** E2E with **`0` diffs**
 
+### Phase 4 Cross-Platform & Codec Highlights (`deckard-9.1-p4`, Verified Real Footage & CI `checkasm`)
+
+All Phase 4 commits (`674eccb29f` -> `cc960e6463`) are verified **3/3 GREEN in CI** across Windows x64, Linux x86_64, and real Apple Silicon (`macos-15` M1) with **bit-exact FNV-64 / SHA-256 parity**:
+
+| Platform / Real-Footage Target | Metric | Baseline | `deckard-9.1-p4` | Proved Gain |
+|---|---|---:|---:|---:|
+| **Apple Silicon (`macos-15` M1)** `prores_idct_put_10_neon` | `checkasm --bench` | `104.9 ns` (C) | **`28.1 ns`** (NEON) | **`3.67x`** |
+| **Apple Silicon (`macos-15` M1)** `prores_idct_put_12_neon` | `checkasm --bench` | `88.0 ns` (C) | **`31.7 ns`** (`29.9 ns` run 2) | **`2.78x`** |
+| **Apple Silicon (`macos-15` M1)** `P010LE`/`P012LE`/`P016LE` | `swscale` NEON `LD2` | Pure C | **3/3 SHA-256 exact** | 16 px/iter NEON |
+| **x86_64 AVX2** `hevc_idct_16x16_10` (`col_limit`) | `checkasm --bench` | `373.2` AVX (`3576.6` C) | **`219.9`** (AVX2) | **`1.70x`** vs AVX (**`16.21x`** vs C) |
+| **x86_64 AVX2** `hevc_idct_32x32_10` (`col_limit`) | `checkasm --bench` | `2052.4` AVX (`25595.6` C) | **`1241.2`** (AVX2) | **`1.65x`** vs AVX (**`20.55x`** vs C) |
+| **4K DNxHR HQX 10-bit** (`real_4k_dnxhr_hqx10.mov`) | MT / 1T CPU-fps | `170.7` / `19.1` (BtbN) | **`265.9`** / **`21.5`** | **`+55.7%`** MT / **`+12.6%`** 1T |
+| **4K DNxHR 4:4:4 10-bit** (`real_4k_dnxhr_444_10.mov`) | MT / 1T CPU-fps | `130.0` / `11.9` (BtbN) | **`176.3`** / **`14.2`** | **`+35.6%`** MT / **`+19.4%`** 1T |
+| **1080p60 VP9 WebM** (*Big Buck Bunny* 10m34s) | 1T CPU-fps / MT SW / Open | `186.4` / `1548.5` / `3.21 ms` | **`200.0`** / **`1773.5`** / **`1.29 ms`** | **`+7.3%`** 1T / **`+14.5%`** MT / **`2.49x`** Open |
+| **4K60 / 8K60 HEVC 10-bit HDR10 SW** | 1T CPU-fps vs `p3` | `14.6` / `3.9 cpu-fps` | **`15.1`** / **`4.0 cpu-fps`** | **`+3.3%`** / **`+1.7%`** over `p3` |
+| **MSVC PGO VP9 Stack-Overflow Fix (`cc960e6463`)** | `inter_pred_8bpp` stack / size | `1.01 MB` stack overflow | **`0` crash, `-294 KB`** | Total 6-DLLs **`10.11 MiB`** (`-12.5%`) |
+
 ### Official FFmpeg `checkasm`, Binary Footprint & Security Hygiene
 
-| Gate | Official BtbN / Stock 9.1 | `deckard-9.1-p3` |
+| Gate | Official BtbN / Stock 9.1 | `deckard-9.1-p4` |
 |---|---|---|
-| Upstream FFmpeg `checkasm` (all enabled DSP/swscale tests) | Baseline | **`8,553 / 8,553` PASS** (`1,768` in `sw_scale`) |
-| `checkasm --bench` (`yuv2yuvX_8_4_0_512_accurate`) | `559.7 cyc` (AVX, `10.62x` vs C) | **`329.7 cyc`** (AVX2, **`18.02x` vs C**, `1.70x` vs AVX) |
-| `checkasm --bench` (`yuv2nv12cX_4_512` / `prores_idct_put_12`) | Corrupt NV12 / `1880.0 cyc` C | **`1,028.1 cyc`** (`15.49x` vs C) / **`223.4 cyc`** (`7.50x` vs C) |
-| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.54 MiB` (`12,102,144 B` MSVC) | **`10.52 MiB`** (`11,028,992 B`, **`-8.9%`** PGO; `11.71 MiB` no-PGO) |
-| Decoded Pixel Parity (FNV-64 across all 14 public + 3 cinema clips) | Baseline | **`17/17` exact match** (`BtbN == Stock == Deckard`) |
-| End-to-End 4K `ffmpeg` Scale SHA-256 (`-cpuflags 0` pure C vs full AVX2) | NV12 **FAIL** | **`5/5` exact match** (`NV12` bilin/bicub, `BGRA` full/half, `P010LE`) |
+| Cross-Platform CI (`Windows x64`, `Linux x86_64`, `macOS Apple Silicon M1`) | Baseline | **3 / 3 GREEN** (full `checkasm` + 40-case `swscale` parity) |
+| Upstream FFmpeg `checkasm` (x86_64 AVX2 + ARM64 NEON) | Baseline | **`100%` PASS** (`hevc_idct_32x32_10_avx2` **`20.55x`** vs C; `prores_idct_put_10_neon` **`3.67x`** vs C on M1) |
+| `checkasm --bench` (`yuv2yuvX_8_4_0_512_accurate` / `yuv2nv12cX_4_512`) | `559.7 cyc` AVX / Corrupt NV12 | **`329.7 cyc`** (**`18.02x`** vs C) / **`1,028.1 cyc`** (**`15.49x`** vs C) |
+| Total 6-DLL Footprint (`avcodec`/`avformat`/`avutil`/`swscale`/`swresample`/`avfilter`) | `11.55 MiB` (`12,102,144 B` MSVC) | **`10.11 MiB`** (`10,599,424 B`, **`-12.5%`** vs Stock MSVC; `~8.8x` smaller than BtbN) |
+| Decoded Pixel Parity (FNV-64 across all public + cinema clips) | Baseline | **`100%` EXACT match** (`BtbN == Stock == Deckard`) |
+| End-to-End 4K `ffmpeg` Scale SHA-256 (`-cpuflags 0` pure C vs full AVX2/NEON) | x86 NV12 **FAIL** | **x86 `5/5` + ARM64 `3/3` exact match** |
 | `libswscale` 40-Case Parity + Canary Row-Overrun Suite (incl. 4K -> 1080p NV12) | `29 / 40` (**`11` FAIL**, `290,059` UV diffs, `151` OOB) | **`40 / 40` PASS** (`0` diffs, `0` OOB) |
-| Local Path & `.pdb` String Leaks / Deterministic PE (`/Brepro`) | `228` leaks / `False` | **`0` leaks** / **`True`** (`10/10` binaries) |
+| Local Path & `.pdb` String Leaks / Deterministic PE (`/Brepro`) | `228` leaks / `False` | **`0` leaks** / **`True`** (`10/10` binaries, zero `pgort` dep) |
 
 ---
 
 ## Reproduce on Your Own Machine with the Exact Same Public Real Footage (No Synthetic Files)
 
-**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p3) (or build from source below) and run:
+**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p4) (or build from source below) and run:
 
 ```powershell
 # Auto-downloads official BtbN FFmpeg 9.1 (GCC) + SHA-256-verified real 1080p/4K public corpus
