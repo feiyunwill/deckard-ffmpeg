@@ -44,6 +44,9 @@
 #include <stdlib.h>
 #include "os_support.h"
 #include "url.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 /* Some systems may not have S_ISFIFO */
 #ifndef S_ISFIFO
@@ -100,6 +103,12 @@ typedef struct FileContext {
     int pkt_size;
     int follow;
     int seekable;
+    int fast_ro;
+    int64_t cached_size;
+    int64_t read_pos;
+#ifdef _WIN32
+    HANDLE win_handle;
+#endif
 #if HAVE_DIRENT_H
     DIR *dir;
 #endif
@@ -149,6 +158,36 @@ static int file_read(URLContext *h, unsigned char *buf, int size)
     FileContext *c = h->priv_data;
     int ret;
     size = FFMIN(size, c->blocksize);
+    if (c->fast_ro) {
+#ifdef _WIN32
+        OVERLAPPED ov;
+        DWORD nread = 0;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset     = (DWORD)(uint64_t)c->read_pos;
+        ov.OffsetHigh = (DWORD)((uint64_t)c->read_pos >> 32);
+        if (!ReadFile(c->win_handle, buf, (DWORD)size, &nread, &ov)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF)
+                return AVERROR_EOF;
+            return AVERROR(EIO);
+        }
+        if (nread == 0)
+            return AVERROR_EOF;
+        c->read_pos += nread;
+        return (int)nread;
+#elif defined(__linux__) || defined(__APPLE__)
+        ssize_t r;
+        do {
+            r = pread(c->fd, buf, size, (off_t)c->read_pos);
+        } while (r == -1 && errno == EINTR);
+        if (r == 0)
+            return AVERROR_EOF;
+        if (r < 0)
+            return AVERROR(errno);
+        c->read_pos += r;
+        return (int)r;
+#endif
+    }
     ret = read(c->fd, buf, size);
     if (ret == 0 && c->follow)
         return AVERROR(EAGAIN);
@@ -251,6 +290,31 @@ static int64_t file_seek(URLContext *h, int64_t pos, int whence)
     if (c->follow && (whence == SEEK_END || whence == AVSEEK_SIZE))
         return AVERROR(ENOSYS); /* true size is not known */
 
+    if (c->fast_ro) {
+        if (whence == AVSEEK_SIZE)
+            return c->cached_size;
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+        if (whence == SEEK_SET) {
+            if (pos < 0)
+                return AVERROR(EINVAL);
+            c->read_pos = pos;
+            return pos;
+        } else if (whence == SEEK_CUR) {
+            int64_t np = c->read_pos + pos;
+            if (np < 0)
+                return AVERROR(EINVAL);
+            c->read_pos = np;
+            return np;
+        } else if (whence == SEEK_END) {
+            int64_t np = c->cached_size + pos;
+            if (np < 0)
+                return AVERROR(EINVAL);
+            c->read_pos = np;
+            return np;
+        }
+#endif
+    }
+
     if (whence == AVSEEK_SIZE) {
         struct stat st;
         ret = fstat(c->fd, &st);
@@ -328,23 +392,41 @@ static int file_open(URLContext *h, const char *filename, int flags)
         return AVERROR(errno);
     c->fd = fd;
 
-    h->is_streamed = !fstat(fd, &st) && S_ISFIFO(st.st_mode);
+    {
+        int st_ok = !fstat(fd, &st);
+        h->is_streamed = st_ok && S_ISFIFO(st.st_mode);
+        if (c->seekable >= 0)
+            h->is_streamed = !c->seekable;
 
-    if (c->pkt_size) {
-        h->max_packet_size = c->pkt_size;
-    } else {
-        /* Buffer writes more than the default 32k to improve throughput especially
+        if (st_ok && S_ISREG(st.st_mode) && !(flags & AVIO_FLAG_WRITE) &&
+            !c->follow && !h->is_streamed) {
+            c->cached_size = st.st_size;
+            c->read_pos    = 0;
+#ifdef _WIN32
+            {
+                intptr_t osfh = _get_osfhandle(fd);
+                if (osfh != -1 && (HANDLE)osfh != INVALID_HANDLE_VALUE) {
+                    c->win_handle = (HANDLE)osfh;
+                    c->fast_ro    = 1;
+                }
+            }
+#else
+            c->fast_ro = 1;
+#endif
+        }
+
+        if (c->pkt_size) {
+            h->max_packet_size = c->pkt_size;
+        } else if (!h->is_streamed && (flags & AVIO_FLAG_WRITE)) {
+            /* Buffer writes more than the default 32k to improve throughput especially
+             * with networked file systems */
+            h->max_packet_size = 262144;
+        }
+        /* Disable per-packet flushing by default to improve throughput especially
          * with networked file systems */
         if (!h->is_streamed && flags & AVIO_FLAG_WRITE)
-             h->max_packet_size = 262144;
+            h->min_packet_size = h->max_packet_size;
     }
-    /* Disable per-packet flushing by default to improve throughput especially
-     * with networked file systems */
-    if (!h->is_streamed && flags & AVIO_FLAG_WRITE)
-        h->min_packet_size = h->max_packet_size;
-
-    if (c->seekable >= 0)
-        h->is_streamed = !c->seekable;
 
     return 0;
 }
