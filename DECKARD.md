@@ -5,7 +5,7 @@ Performance-optimized, strictly **LGPL-2.1+** fork of [FFmpeg](https://ffmpeg.or
 - **Web & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/
 - **Upstream Base:** `release/9.1` (`0cad0744d7`)
 - **Active Branch:** `deckard/9.1`
-- **Latest Release Tag:** [`deckard-9.1-p4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p4) (previous: [`deckard-9.1-p3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p3), [`deckard-9.1-p2.4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.4), [`deckard-9.1-p2.3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.3), [`deckard-9.1-p2.2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.2), [`deckard-9.1-p2.1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.1), [`deckard-9.1-p2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2), [`deckard-9.1-p1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p1))
+- **Latest Release Tag:** [`deckard-9.1-p7`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p7) (previous: [`deckard-9.1-p6`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p6), [`deckard-9.1-p5`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p5), [`deckard-9.1-p4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p4), [`deckard-9.1-p3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p3), [`deckard-9.1-p2.4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.4), [`deckard-9.1-p2.3`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.3), [`deckard-9.1-p2.2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.2), [`deckard-9.1-p2.1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2.1), [`deckard-9.1-p2`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p2), [`deckard-9.1-p1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p1))
 - **Clean Diff vs Upstream:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
 - **Standalone Benchmarks & Parity Suite:** [`bench/README.md`](bench/README.md)
 
@@ -16,7 +16,7 @@ Performance-optimized, strictly **LGPL-2.1+** fork of [FFmpeg](https://ffmpeg.or
 This repository contains the customized FFmpeg source code (`deckard-ffmpeg`, branch `deckard/9.1`) dynamically linked by Deckard Player, configured with `--disable-gpl` and distributed under the **GNU Lesser General Public License, Version 2.1 or later** ([`COPYING.LGPLv2.1`](COPYING.LGPLv2.1)).
 
 - **Upstream Base:** `release/9.1` (`0cad0744d7`)
-- **Release Tag:** `deckard-9.1-p4`
+- **Release Tag:** `deckard-9.1-p7`
 - **Statically Linked Third-Party Dependencies:**
   - `dav1d` (commit `12da134`, BSD-2-Clause): https://code.videolan.org/videolan/dav1d — built with optional BSD-2-Clause patches [`patches/dav1d/0001-packed-2d-scan-descriptors.patch`](patches/dav1d/0001-packed-2d-scan-descriptors.patch) and [`patches/dav1d/0002-inline-msac-bool-equi.patch`](patches/dav1d/0002-inline-msac-bool-equi.patch) (applied automatically by `scripts/build_win64_msvc.ps1`)
   - `zlib-ng` (`2.3.3`, zlib License): https://github.com/zlib-ng/zlib-ng
@@ -24,7 +24,7 @@ This repository contains the customized FFmpeg source code (`deckard-ffmpeg`, br
 
 ---
 
-## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p6`)
+## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p7`)
 
 All modifications are isolated as clean, atomic, upstreamable commits with zero public ABI breaks, zero GPL code, and runtime CPUID dispatch (zero global `/arch:AVX2`):
 
@@ -71,7 +71,13 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 32. **`eaa640b5f0` — `x86/h264dsp: add AVX2 10-bit v_deblock, 10-bit idct8, and 8-bit idct8_dc/add4`:** Adds single-pass 256-bit YMM 10-bit `deblock_v_luma_10_avx2` (`34.2 -> 24.2`, **`1.41x`** vs AVX), zero-stack-spill 256-bit YMM 10-bit `idct8_add_10_avx2` (`67.2 -> 63.1`, **`1.07x`** vs AVX), pure-XMM 8-bit `idct8_dc_add_8_avx2` (`10.2 -> 5.0`, **`2.04x`** vs 1997 MMXEXT), and dual-block 256-bit YMM 8-bit `idct8_add4_8_avx2`. Zero-PGO identical-binary real 4K H.264 8-bit `-threads 1` decode: **`+2.1%`** on Linux GCC Xeon 6975P-C (`jf_4k_avc_40m.mp4`) and **`+7.0%`** on Win64 Intel i7-7800X (100 Mbps 4K H.264), bit-exact SHA-256 parity. See [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) for all 5 standalone upstreamable patches.
 
 ### Phase 6 (`deckard-9.1-p6`)
-33. **Build matrix (`scripts/build_win64_msvc.ps1`):** Enables native strictly-LGPL-2.1+ Blu-ray `vc1` (`WVC1`) and `wmv3` decoders (sharing 100% of VC-1's object code), `vc1` parser, and all 8 `vc1`/`wmv3` `d3d11va`/`d3d11va2`/`d3d12va`/`dxva2` hardware accelerators (`+123.3 KiB` compressed ZIP, `10.46 MiB` total uncompressed 6-DLL footprint).
+33. **`6365435f29` — `build: enable LGPL vc1/wmv3 decoders, vc1 parser, and D3D11VA/D3D12VA/DXVA2 hwaccels`:** Enables native strictly-LGPL-2.1+ Blu-ray `vc1` (`WVC1`) and `wmv3` decoders (sharing 100% of VC-1's object code), `vc1` parser, and all 8 `vc1`/`wmv3` `d3d11va`/`d3d11va2`/`d3d12va`/`dxva2` hardware accelerators (`+123.3 KiB` compressed ZIP, `10.46 MiB` total uncompressed 6-DLL footprint).
+
+### Phase 7 (`deckard-9.1-p7` — Same-ISA AVX2-vs-AVX2 Proof, Zero PGO)
+34. **`ed274a30ce` — `x86/h2656_sao: optimize AVX2 8/10/12-bit SAO band and edge filters via vpshufb LUTs`:** Beats upstream HEVC + VVC `INIT_YMM avx2` SAO across **35/35 kernels** (`127/127` `checkasm` PASS) on identical Linux GCC Intel Xeon 6975P-C (zero PGO): up to **`3.74x`** (`vvc_sao_band_128_8`), **`3.67x`** (`hevc_sao_band_16_8`), **`3.49x`** (`hevc_sao_band_64_8`), **`2.59x`** (`hevc_sao_edge_64_10`), **`2.56x`** (`vvc_sao_edge_128_10`), **`1.81x`** (`hevc_sao_band_32_12`), **`1.26x`** (`vvc_sao_edge_64_8`).
+35. **`6cc236dd2a` — `x86/vvc/alf: pair ALF taps via distributive pmaddwd to halve multiplies and shuffles in AVX2`:** Beats upstream 2023–2024 VVC (H.266) `INIT_YMM avx2` Adaptive Loop Filter across **24/24 kernels** (`3,264/3,264` `checkasm` PASS) at **`1.25x–1.36x`** on Xeon 6975P-C (**`1.20x–1.66x`** on Skylake-X) by halving `vpmaddwd` multiplies (`24->12` luma / `12->6` chroma) and cutting port-5 shuffles (`60->24` luma / `30->9` chroma).
+36. **`9ecdd5bb88` — `x86/h2656_inter,hevc/mc: eliminate redundant AVX2 SBUTTERFLY and cross-lane shuffles via even/odd filtering`:** Beats upstream HEVC + VVC `INIT_YMM avx2` MC (`4,310/4,310` `checkasm` PASS) at up to **`1.48x`** (`qpel_bi_h32_8`, `qpel_h32_8`), **`1.44x`** (`qpel_bi_hv16_10`), **`1.41x`** (`epel_bi_h32_8`), **`1.39x`** (`epel_bi_h16_10`), **`1.33x`** (`qpel_bi_h16_10`; **`1.50x`** Skylake-X), and **`1.32x`** (`qpel_bi_v32_8`), delivering **`+1.93%`** (4K60 HEVC 10-bit HDR10) and **`+1.29%`** (4K60 HEVC 8-bit) end-to-end 1T speedups on real footage with zero PGO on Linux GCC.
+37. **`27fcd088f0` — `x86/vp9mc: optimize AVX2 8-tap H (zero-SBUTTERFLY even/odd) and V (2-row sliding window)`:** Beats Ronald S. Bultje's VP9 `INIT_YMM avx2` MC (`486/486` `checkasm` PASS) at up to **`1.29x`** (`avg_32h_8bpp`), **`1.28x`** (`put_32v_8bpp`, `avg_64h_8bpp`), **`1.25x`** (`put_32hv_8bpp`), **`1.18x`** (`put_32v_10bpp`), and **`1.17x`** (`put_32v_12bpp`), solving upstream's `; FIXME maybe reuse loads from previous rows` with 8× fewer L1D reads. All 4 optimizations are also packaged as standalone upstream patches `0006`–`0009` in [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md).
 
 ### Build & Profile-Guided Optimization (`scripts/build_win64_msvc.ps1`)
 - Per-DLL `/GENPROFILE:PGD=...` -> multi-workload training -> `/USEPROFILE:PGD=...,AGGRESSIVE`.

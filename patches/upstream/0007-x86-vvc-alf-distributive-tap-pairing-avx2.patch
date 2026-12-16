@@ -1,0 +1,151 @@
+From 6cc236dd2af601b8291b3650e1fb911caf7e7456 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Wed, 16 Dec 2026 01:55:07 +0000
+Subject: [PATCH] x86/vvc/alf: pair ALF taps via distributive pmaddwd to halve
+ multiplies and shuffles in AVX2
+
+---
+ libavcodec/x86/vvc/alf.asm | 107 +++++++++++++++++++------------------
+ 1 file changed, 54 insertions(+), 53 deletions(-)
+
+diff --git a/libavcodec/x86/vvc/alf.asm b/libavcodec/x86/vvc/alf.asm
+index 04da800ad8..f2b50e7b7f 100644
+--- a/libavcodec/x86/vvc/alf.asm
++++ b/libavcodec/x86/vvc/alf.asm
+@@ -124,53 +124,63 @@ SECTION .text
+ %endif
+ %endmacro
+ 
+-; FILTER(param_idx)
+-; input:   m2, m9, m10
+-; output:  m0, m1
+-; tmp:     m11-m13
+-%macro FILTER 1
+-    %assign i (%1 % 4)
+-    %assign j (%1 / 4 + 3)
+-    %assign k (%1 / 4 + 6)
+-    %define filters m %+ j
+-    %define clips m %+ k
+-
+-    pshufb           m12, clips, [param_shuffe_ %+ i]        ;clip
++; ALF_CLIP_SUM(param_idx, bottom, top, byte_offset, dst_reg)
++; input:   m2 (center pixel), m6..m8 (clips), m14 (0 when ps != 1 || UNIX64)
++; output:  dst_reg = clip(top - c, -clip, +clip) + clip(bot - c, -clip, +clip)
++; tmp:     m9..m12
++%macro ALF_CLIP_SUM 5
++    %assign %%i (%1 % 4)
++    %assign %%k (%1 / 4 + 6)
++    %define %%clips m %+ %%k
++
++    LOAD_PIXELS      m10, [%2 + %4]
++    LOAD_PIXELS       m9, [%3 - %4]
++    pshufb           m12, %%clips, [param_shuffe_ %+ %%i]    ;clip
+ %if ps != 1 || UNIX64
+     psubw            m11, m14, m12                           ;-clip
+ %else
+     pxor             m11, m11
+     psubw            m11, m12                                ;-clip
+ %endif
+-
+     psubw             m9, m2
+     CLIPW             m9, m11, m12
+-
+     psubw            m10, m2
+     CLIPW            m10, m11, m12
+-
+-    punpckhwd        m13, m9, m10
+-    punpcklwd         m9, m9, m10
+-
+-    pshufb           m12, filters, [param_shuffe_ %+ i]       ;filter
+-    punpcklwd        m10, m12, m12
+-    punpckhwd        m12, m12, m12
+-
+-    pmaddwd           m9, m10
+-    pmaddwd          m12, m13
+-
+-    paddd             m0, m9
+-    paddd             m1, m12
++    paddw             %5, m9, m10
+ %endmacro
+ 
+-; FILTER(param_idx, bottom, top, byte_offset)
+-; input:  param_idx, bottom, top, byte_offset
+-; output: m0, m1
+-; temp:   m9, m10
+-%macro FILTER 4
+-    LOAD_PIXELS      m10, [%2 + %4]
+-    LOAD_PIXELS       m9,  [%3 - %4]
+-    FILTER  %1
++; FILTER_PAIR(idx0, bot0, top0, off0, idx1, bot1, top1, off1)
++; Distributive tap pairing: w0*(clip(t0-c)+clip(b0-c)) + w1*(clip(t1-c)+clip(b1-c))
++; Halves pmaddwd + paddd and eliminates filter pshufb/punpck via pshufd.
++%macro FILTER_PAIR 8
++    %assign %%i (%1 % 4)
++    %assign %%j (%1 / 4 + 3)
++    %define %%filters m %+ %%j
++
++    ALF_CLIP_SUM      %1, %2, %3, %4, m13
++    ALF_CLIP_SUM      %5, %6, %7, %8, m9
++
++    punpcklwd        m10, m13, m9
++    punpckhwd        m13, m13, m9
++%if %%i == 0
++    pshufd           m11, %%filters, q0000
++%if LUMA
++    pshufd           m12, %%filters, q2222
++%endif
++%else
++    pshufd           m11, %%filters, q1111
++%if LUMA
++    pshufd           m12, %%filters, q3333
++%endif
++%endif
++    pmaddwd          m10, m11
++%if LUMA
++    pmaddwd          m13, m12
++%else
++    pmaddwd          m13, m11
++%endif
++    paddd             m0, m10
++    paddd             m1, m13
+ %endmacro
+ 
+ ; GET_SRCS(line)
+@@ -304,25 +314,16 @@ SECTION .text
+ 
+     GET_SRCS %1
+ %if LUMA
+-    FILTER         0,  s5q,  s6q,  0 * ps
+-    FILTER         1,  s3q,  s4q,  1 * ps
+-    FILTER         2,  s3q,  s4q,  0 * ps
+-    FILTER         3,  s3q,  s4q, -1 * ps
+-    FILTER         4,  s1q,  s2q,  2 * ps
+-    FILTER         5,  s1q,  s2q,  1 * ps
+-    FILTER         6,  s1q,  s2q,  0 * ps
+-    FILTER         7,  s1q,  s2q, -1 * ps
+-    FILTER         8,  s1q,  s2q, -2 * ps
+-    FILTER         9, srcq, srcq,  3 * ps
+-    FILTER        10, srcq, srcq,  2 * ps
+-    FILTER        11, srcq, srcq,  1 * ps
++    FILTER_PAIR    0,  s5q,  s6q,  0 * ps,  1,  s3q,  s4q,  1 * ps
++    FILTER_PAIR    2,  s3q,  s4q,  0 * ps,  3,  s3q,  s4q, -1 * ps
++    FILTER_PAIR    4,  s1q,  s2q,  2 * ps,  5,  s1q,  s2q,  1 * ps
++    FILTER_PAIR    6,  s1q,  s2q,  0 * ps,  7,  s1q,  s2q, -1 * ps
++    FILTER_PAIR    8,  s1q,  s2q, -2 * ps,  9, srcq, srcq,  3 * ps
++    FILTER_PAIR   10, srcq, srcq,  2 * ps, 11, srcq, srcq,  1 * ps
+ %else
+-    FILTER         0,  s3q,  s4q,  0 * ps
+-    FILTER         1,  s1q,  s2q,  1 * ps
+-    FILTER         2,  s1q,  s2q,  0 * ps
+-    FILTER         3,  s1q,  s2q, -1 * ps
+-    FILTER         4, srcq, srcq,  2 * ps
+-    FILTER         5, srcq, srcq,  1 * ps
++    FILTER_PAIR    0,  s3q,  s4q,  0 * ps,  1,  s1q,  s2q,  1 * ps
++    FILTER_PAIR    2,  s1q,  s2q,  0 * ps,  3,  s1q,  s2q, -1 * ps
++    FILTER_PAIR    4, srcq, srcq,  2 * ps,  5, srcq, srcq,  1 * ps
+ %endif
+     SHIFT_VB %1
+ %endmacro
+-- 
+2.49.0.windows.1
+

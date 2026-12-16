@@ -1,0 +1,353 @@
+From 27fcd088f03232c4b94acfbffd6fcf0b44a21cf3 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Wed, 16 Dec 2026 02:06:40 +0000
+Subject: [PATCH] x86/vp9mc: optimize AVX2 8-tap H (zero-SBUTTERFLY even/odd)
+ and V (2-row sliding window)
+
+---
+ libavcodec/x86/vp9mc.asm       | 122 +++++++++++++++++++++++++++++
+ libavcodec/x86/vp9mc_16bpp.asm | 139 +++++++++++++++++++++++++++++++++
+ 2 files changed, 261 insertions(+)
+
+diff --git a/libavcodec/x86/vp9mc.asm b/libavcodec/x86/vp9mc.asm
+index bd38197eed..6eb287b421 100644
+--- a/libavcodec/x86/vp9mc.asm
++++ b/libavcodec/x86/vp9mc.asm
+@@ -128,6 +128,7 @@ FILTER
+ 
+ filter4_h_perm0: db 0, 1, 1, 2, 2, 3, 3, 4, 2, 3, 3, 4, 4, 5, 5, 6
+ filter4_h_perm1: db 1, 2, 2, 3, 3, 4, 4, 5, 3, 4, 4, 5, 5, 6, 6, 7
++pb_interleave_eo8: times 2 db 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15
+ 
+ %if HAVE_AVX512ICL_EXTERNAL && ARCH_X86_64
+ ALIGN 64
+@@ -359,6 +360,38 @@ cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _8, 6, 6, 14, dst, dstride, src, sstride, h
+     mova        m9, [filteryq+32]
+     mova       m10, [filteryq+64]
+     mova       m11, [filteryq+96]
++%if cpuflag(avx2)
++    mova       m12, [pb_interleave_eo8]
++align 16
++.loop:
++    movu        m0, [srcq-3]
++    movu        m1, [srcq-2]
++    movu        m2, [srcq-1]
++    movu        m3, [srcq+0]
++    pmaddubsw   m0, m8
++    pmaddubsw   m1, m8
++    pmaddubsw   m2, m9
++    pmaddubsw   m3, m9
++    movu        m4, [srcq+1]
++    movu        m5, [srcq+2]
++    movu        m6, [srcq+3]
++    movu        m7, [srcq+4]
++    add       srcq, sstrideq
++    pmaddubsw   m4, m10
++    pmaddubsw   m5, m10
++    pmaddubsw   m6, m11
++    pmaddubsw   m7, m11
++    paddw       m0, m4
++    paddw       m1, m5
++    paddw       m2, m6
++    paddw       m3, m7
++    paddsw      m0, m2
++    paddsw      m1, m3
++    pmulhrsw    m0, m13
++    pmulhrsw    m1, m13
++    packuswb    m0, m1
++    pshufb      m0, m12
++%else
+ .loop:
+     movu        m0, [srcq-3]
+     movu        m1, [srcq-2]
+@@ -390,6 +423,7 @@ cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _8, 6, 6, 14, dst, dstride, src, sstride, h
+     pmulhrsw    m0, m13
+     pmulhrsw    m1, m13
+     packuswb    m0, m1
++%endif
+ %ifidn %1, avg
+     pavgb       m0, [dstq]
+ %endif
+@@ -654,6 +688,93 @@ filter_v_fn avg
+ 
+ %macro filter_vx2_fn 1
+ %assign %%px mmsize
++%if cpuflag(avx2)
++cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _8, 6, 9, 16, dst, dstride, src, sstride, h, filtery, sstride3, dst0, h0
++    mova       m13, [pw_256]
++    mova        m8, [filteryq+ 0]
++    mova        m9, [filteryq+32]
++    mova       m10, [filteryq+64]
++    mova       m11, [filteryq+96]
++    lea  sstride3q, [sstrideq*3]
++    sub       srcq, sstride3q
++    lea   filteryq, [srcq+16]
++    lea      dst0q, [dstq+16]
++    mov        h0d, hd
++.strip:
++    movu       xm0, [srcq]
++    movu       xm1, [srcq+sstrideq]
++    movu       xm2, [srcq+sstrideq*2]
++    movu       xm3, [srcq+sstride3q]
++    lea       srcq, [srcq+sstrideq*4]
++    movu       xm4, [srcq]
++    movu       xm5, [srcq+sstrideq]
++    movu      xm12, [srcq+sstrideq*2]
++    add       srcq, sstride3q
++    vinserti128 m6, m0, xm1, 1
++    vinserti128 m7, m1, xm2, 1
++    punpcklbw   m0, m6, m7
++    punpckhbw   m1, m6, m7
++    vinserti128 m6, m2, xm3, 1
++    vinserti128 m7, m3, xm4, 1
++    punpcklbw   m2, m6, m7
++    punpckhbw   m3, m6, m7
++    vinserti128 m6, m4, xm5, 1
++    vinserti128 m7, m5, xm12, 1
++    punpcklbw   m4, m6, m7
++    punpckhbw   m5, m6, m7
++align 16
++.loop:
++    movu       xm6, [srcq]
++    movu       xm7, [srcq+sstrideq]
++    lea       srcq, [srcq+sstrideq*2]
++    vinserti128 m14, m12, xm6, 1
++    mova       xm12, xm7
++    vinserti128  m6,  m6, xm7, 1
++    punpckhbw    m7, m14, m6
++    punpcklbw    m6, m14, m6
++    pmaddubsw    m0, m8
++    pmaddubsw    m1, m8
++    pmaddubsw   m14, m4, m10
++    pmaddubsw   m15, m5, m10
++    paddw        m0, m14
++    paddw        m1, m15
++    pmaddubsw   m14, m2, m9
++    pmaddubsw   m15, m6, m11
++    paddw       m14, m15
++    paddsw       m0, m14
++    pmaddubsw   m14, m3, m9
++    pmaddubsw   m15, m7, m11
++    paddw       m14, m15
++    paddsw       m1, m14
++    pmulhrsw     m0, m13
++    pmulhrsw     m1, m13
++    packuswb     m0, m1
++%ifidn %1, avg
++    mova       xm14, [dstq]
++    vinserti128 m14, m14, [dstq+dstrideq], 1
++    pavgb        m0, m14
++%endif
++    mova        [dstq], xm0
++    vextracti128 [dstq+dstrideq], m0, 1
++    mova         m0, m2
++    mova         m1, m3
++    mova         m2, m4
++    mova         m3, m5
++    mova         m4, m6
++    mova         m5, m7
++    lea        dstq, [dstq+dstrideq*2]
++    sub          hd, 2
++    jg .loop
++    test      dst0q, dst0q
++    jz .done
++    mov        srcq, filteryq
++    mov        dstq, dst0q
++    mov          hd, h0d
++    xor       dst0d, dst0d
++    jmp .strip
++.done:
++    RET
++%else
+ cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _8, 6, 8, 14, dst, dstride, src, sstride, h, filtery, src4, sstride3
+     mova       m13, [pw_256]
+     lea  sstride3q, [sstrideq*3]
+@@ -706,6 +827,7 @@ cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _8, 6, 8, 14, dst, dstride, src, sstride, h
+     dec         hd
+     jg .loop
+     RET
++%endif
+ %endmacro
+ 
+ INIT_XMM ssse3
+diff --git a/libavcodec/x86/vp9mc_16bpp.asm b/libavcodec/x86/vp9mc_16bpp.asm
+index d86a89ccba..c370fc575a 100644
+--- a/libavcodec/x86/vp9mc_16bpp.asm
++++ b/libavcodec/x86/vp9mc_16bpp.asm
+@@ -27,6 +27,7 @@ SECTION_RODATA 32
+ cextern pd_64
+ cextern pw_1023
+ cextern pw_4095
++pb_interleave_eo16: times 2 db 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
+ 
+ SECTION .text
+ 
+@@ -116,6 +117,46 @@ filter_h4_fn avg
+ cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _10, 6, 6, %2, dst, dstride, src, sstride, h, filtery
+     mova        m5, [pw_1023]
+ .body:
++%if ARCH_X86_64 && cpuflag(avx2)
++    mova       m11, [pb_interleave_eo16]
++    mova        m6, [pd_64]
++    mova        m7, [filteryq+ 0]
++    mova        m8, [filteryq+32]
++    mova        m9, [filteryq+64]
++    mova       m10, [filteryq+96]
++align 16
++.loop:
++    pmaddwd     m0, m7, [srcq-6]
++    pmaddwd     m1, m7, [srcq-4]
++    pmaddwd     m2, m8, [srcq-2]
++    pmaddwd     m3, m8, [srcq+0]
++    paddd       m0, m2
++    paddd       m1, m3
++    pmaddwd     m4, m9, [srcq+2]
++    pmaddwd     m2, m9, [srcq+4]
++    paddd       m0, m4
++    paddd       m1, m2
++    pmaddwd     m3, m10, [srcq+6]
++    pmaddwd     m4, m10, [srcq+8]
++    add       srcq, sstrideq
++    paddd       m0, m3
++    paddd       m1, m4
++    paddd       m0, m6
++    paddd       m1, m6
++    psrad       m0, 7
++    psrad       m1, 7
++    packusdw    m0, m1
++    pshufb      m0, m11
++    pminsw      m0, m5
++%ifidn %1, avg
++    pavgw       m0, [dstq]
++%endif
++    mova    [dstq], m0
++    add       dstq, dstrideq
++    dec         hd
++    jg .loop
++    RET
++%else
+ %if notcpuflag(sse4) && ARCH_X86_64
+     pxor       m11, m11
+ %endif
+@@ -191,6 +232,7 @@ cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _10, 6, 6, %2, dst, dstride, src, sstride,
+     dec         hd
+     jg .loop
+     RET
++%endif
+ 
+ cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _12, 6, 6, %2, dst, dstride, src, sstride, h, filtery
+     mova        m5, [pw_4095]
+@@ -307,6 +349,102 @@ filter_v4_fn avg
+ 
+ %macro filter_v_fn 1-2 13
+ %assign %%px mmsize/2
++%if ARCH_X86_64 && cpuflag(avx2)
++cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _10, 6, 10, 16, dst, dstride, src, sstride, h, filtery, sstride3, dst0, h0, pmax
++    lea      pmaxq, [pw_1023]
++.body:
++    mova       m13, [pd_64]
++    mova        m8, [filteryq+  0]
++    mova        m9, [filteryq+ 32]
++    mova       m10, [filteryq+ 64]
++    mova       m11, [filteryq+ 96]
++    lea  sstride3q, [sstrideq*3]
++    sub       srcq, sstride3q
++    lea   filteryq, [srcq+16]
++    lea      dst0q, [dstq+16]
++    mov        h0d, hd
++.strip:
++    movu       xm0, [srcq]
++    movu       xm1, [srcq+sstrideq]
++    movu       xm2, [srcq+sstrideq*2]
++    movu       xm3, [srcq+sstride3q]
++    lea       srcq, [srcq+sstrideq*4]
++    movu       xm4, [srcq]
++    movu       xm5, [srcq+sstrideq]
++    movu      xm12, [srcq+sstrideq*2]
++    add       srcq, sstride3q
++    vinserti128 m6, m0, xm1, 1
++    vinserti128 m7, m1, xm2, 1
++    punpcklwd   m0, m6, m7
++    punpckhwd   m1, m6, m7
++    vinserti128 m6, m2, xm3, 1
++    vinserti128 m7, m3, xm4, 1
++    punpcklwd   m2, m6, m7
++    punpckhwd   m3, m6, m7
++    vinserti128 m6, m4, xm5, 1
++    vinserti128 m7, m5, xm12, 1
++    punpcklwd   m4, m6, m7
++    punpckhwd   m5, m6, m7
++align 16
++.loop:
++    movu       xm6, [srcq]
++    movu       xm7, [srcq+sstrideq]
++    lea       srcq, [srcq+sstrideq*2]
++    vinserti128 m14, m12, xm6, 1
++    mova       xm12, xm7
++    vinserti128  m6,  m6, xm7, 1
++    punpckhwd    m7, m14, m6
++    punpcklwd    m6, m14, m6
++    pmaddwd      m0, m8
++    pmaddwd      m1, m8
++    pmaddwd     m14, m4, m10
++    pmaddwd     m15, m5, m10
++    paddd        m0, m14
++    paddd        m1, m15
++    pmaddwd     m14, m2, m9
++    pmaddwd     m15, m6, m11
++    paddd       m14, m15
++    paddd        m0, m14
++    pmaddwd     m14, m3, m9
++    pmaddwd     m15, m7, m11
++    paddd       m14, m15
++    paddd        m1, m14
++    paddd        m0, m13
++    paddd        m1, m13
++    psrad        m0, 7
++    psrad        m1, 7
++    packusdw     m0, m1
++    pminsw       m0, [pmaxq]
++%ifidn %1, avg
++    mova       xm14, [dstq]
++    vinserti128 m14, m14, [dstq+dstrideq], 1
++    pavgw        m0, m14
++%endif
++    mova        [dstq], xm0
++    vextracti128 [dstq+dstrideq], m0, 1
++    mova         m0, m2
++    mova         m1, m3
++    mova         m2, m4
++    mova         m3, m5
++    mova         m4, m6
++    mova         m5, m7
++    lea        dstq, [dstq+dstrideq*2]
++    sub          hd, 2
++    jg .loop
++    test      dst0q, dst0q
++    jz .done
++    mov        srcq, filteryq
++    mov        dstq, dst0q
++    mov          hd, h0d
++    xor       dst0d, dst0d
++    jmp .strip
++.done:
++    RET
++
++cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _12, 6, 10, 16, dst, dstride, src, sstride, h, filtery, sstride3, dst0, h0, pmax
++    lea      pmaxq, [pw_4095]
++    jmp mangle(private_prefix %+ _ %+ vp9_%1_8tap_1d_v_ %+ %%px %+ _10 %+ SUFFIX).body
++%else
+ %if ARCH_X86_64
+ cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _10, 6, 8, %2, dst, dstride, src, sstride, h, filtery, src4, sstride3
+ %else
+@@ -418,6 +556,7 @@ cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _12, 4, 7, %2, dst, dstride, src, sstride,
+ %endif
+     mova        m5, [pw_4095]
+     jmp mangle(private_prefix %+ _ %+ vp9_%1_8tap_1d_v_ %+ %%px %+ _10 %+ SUFFIX).body
++%endif
+ %endmacro
+ 
+ INIT_XMM sse2
+-- 
+2.49.0.windows.1
+
