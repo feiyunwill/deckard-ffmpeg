@@ -33,16 +33,17 @@ cextern pw_16
 cextern pw_1
 cextern pb_0
 
-pad10: times 8 dw 10*1023
-pad20: times 8 dw 20*1023
-pad30: times 8 dw 30*1023
-depad: times 4 dd 32*20*1023 + 512
-depad2: times 8 dw 20*1023 + 16*1022 + 16
-unpad: times 8 dw 16*1022/32 ; needs to be mod 16
+pad10:   times 16 dw 10*1023
+pad20:   times 16 dw 20*1023
+pad30:   times 16 dw 30*1023
+depad:   times 8  dd 32*20*1023 + 512
+depad2:  times 16 dw 20*1023 + 16*1022 + 16
+unpad:   times 16 dw 16*1022/32 ; needs to be mod 16
+pw_16_y: times 16 dw 16
 
-tap1: times 4 dw  1, -5
-tap2: times 4 dw 20, 20
-tap3: times 4 dw -5,  1
+tap1:    times 8  dw  1, -5
+tap2:    times 8  dw 20, 20
+tap3:    times 8  dw -5,  1
 
 SECTION .text
 
@@ -878,3 +879,468 @@ cglobal_mc %1, mc23, %2, 3,7,12
 %endmacro
 
 MC MC23
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+%macro AVG_MOV_U 2
+    pavgw %2, %1
+    movu  %1, %2
+%endmacro
+
+%macro MC00_16_AVX2 1
+cglobal %1_h264_qpel16_mc00_10, 3,5,4
+    lea      r3, [r2*3]
+    mov     r4d, 4
+.loop:
+    movu     m0, [r1]
+    movu     m1, [r1+r2]
+    movu     m2, [r1+r2*2]
+    movu     m3, [r1+r3]
+    OP_YMM  [r0],      m0
+    OP_YMM  [r0+r2],   m1
+    OP_YMM  [r0+r2*2], m2
+    OP_YMM  [r0+r3],   m3
+    lea      r0, [r0+r2*4]
+    lea      r1, [r1+r2*4]
+    dec     r4d
+    jg     .loop
+    RET
+%endmacro
+
+%macro MC20_16_AVX2 1
+cglobal %1_h264_qpel16_mc20_10, 3,4,10
+    mov     r3d, 16
+    mova     m1, [pw_pixel_max]
+    mova     m8, [pw_16_y]
+    pxor     m9, m9
+.nextrow:
+    movu     m2, [r1-4]
+    paddw    m2, [r1+6]
+    movu     m3, [r1-2]
+    paddw    m3, [r1+4]
+    movu     m4, [r1]
+    paddw    m4, [r1+2]
+    FILT_H   m2, m3, m4, m8
+    psraw    m2, 1
+    CLIPW    m2, m9, m1
+    OP_YMM  [r0], m2
+    add      r0, r2
+    add      r1, r2
+    dec     r3d
+    jg .nextrow
+    RET
+%endmacro
+
+%macro MC10_30_16_AVX2 1
+cglobal %1_h264_qpel16_mc30_10, 3,5,10
+    lea      r4, [r1+2]
+    jmp %1_h264_qpel16_mc10_10_avx2_body
+
+cglobal %1_h264_qpel16_mc10_10, 3,5,10
+    mov      r4, r1
+%1_h264_qpel16_mc10_10_avx2_body:
+    mov     r3d, 16
+    mova     m1, [pw_pixel_max]
+    mova     m8, [pw_16_y]
+    pxor     m9, m9
+.nextrow:
+    movu     m2, [r1-4]
+    paddw    m2, [r1+6]
+    movu     m3, [r1-2]
+    paddw    m3, [r1+4]
+    movu     m4, [r1]
+    paddw    m4, [r1+2]
+    FILT_H   m2, m3, m4, m8
+    psraw    m2, 1
+    CLIPW    m2, m9, m1
+    pavgw    m2, [r4]
+    OP_YMM  [r0], m2
+    add      r0, r2
+    add      r1, r2
+    add      r4, r2
+    dec     r3d
+    jg .nextrow
+    RET
+%endmacro
+
+%macro FILT_V_AVX2 8 ; m0..m4, new_m5, t1, t2 (m8=pw_16_y, m9=0, m10=pw_pixel_max)
+    movu     %6, [r1]
+    paddw    %1, %6
+    paddw    %7, %2, %5
+    paddw    %8, %3, %4
+    FILT_H   %1, %7, %8, m8
+    psraw    %1, 1
+    CLIPW    %1, m9, m10
+%endmacro
+
+%macro MC02_16_AVX2 1
+cglobal %1_h264_qpel16_mc02_10, 3,5,11
+    PRELOAD_V
+    mova     m8, [pw_16_y]
+    pxor     m9, m9
+    mova    m10, [pw_pixel_max]
+    mov     r4d, 8
+.loop:
+    FILT_V_AVX2 m0, m1, m2, m3, m4, m5, m6, m7
+    OP_YMM  [r0], m0
+    add      r1, r2
+
+    FILT_V_AVX2 m1, m2, m3, m4, m5, m6, m7, m0
+    OP_YMM  [r0+r2], m1
+    add      r1, r2
+
+    mova     m0, m2
+    mova     m1, m3
+    mova     m2, m4
+    mova     m3, m5
+    mova     m4, m6
+    lea      r0, [r0+2*r2]
+    dec     r4d
+    jg     .loop
+    RET
+%endmacro
+
+%macro MC01_03_16_AVX2 1
+cglobal %1_h264_qpel16_mc03_10, 3,6,11
+    lea      r4, [r1+r2]
+    jmp %1_h264_qpel16_mc01_10_avx2_body
+
+cglobal %1_h264_qpel16_mc01_10, 3,6,11
+    mov      r4, r1
+%1_h264_qpel16_mc01_10_avx2_body:
+    PRELOAD_V
+    mova     m8, [pw_16_y]
+    pxor     m9, m9
+    mova    m10, [pw_pixel_max]
+    mov     r5d, 8
+.loop:
+    FILT_V_AVX2 m0, m1, m2, m3, m4, m5, m6, m7
+    pavgw    m0, [r4]
+    OP_YMM  [r0], m0
+    add      r1, r2
+
+    FILT_V_AVX2 m1, m2, m3, m4, m5, m6, m7, m0
+    pavgw    m1, [r4+r2]
+    OP_YMM  [r0+r2], m1
+    add      r1, r2
+
+    mova     m0, m2
+    mova     m1, m3
+    mova     m2, m4
+    mova     m3, m5
+    mova     m4, m6
+    lea      r0, [r0+2*r2]
+    lea      r4, [r4+2*r2]
+    dec     r5d
+    jg     .loop
+    RET
+%endmacro
+
+%macro H_FILT_INLINE_AVX2 4 ; src_expr, dst_ym, t1, t2 (m8=pw_16_y, m9=0, m10=pw_pixel_max)
+    movu     %2, [%1-4]
+    paddw    %2, [%1+6]
+    movu     %3, [%1-2]
+    paddw    %3, [%1+4]
+    movu     %4, [%1]
+    paddw    %4, [%1+2]
+    FILT_H   %2, %3, %4, m8
+    psraw    %2, 1
+    CLIPW    %2, m9, m10
+%endmacro
+
+%macro MC11_31_13_33_16_AVX2 1
+cglobal %1_h264_qpel16_mc31_10, 3,6,14
+    mov      r4, r1
+    add      r1, 2
+    jmp %1_h264_qpel16_mc11_10_avx2_body
+
+cglobal %1_h264_qpel16_mc13_10, 3,6,14
+    lea      r4, [r1+r2]
+    jmp %1_h264_qpel16_mc11_10_avx2_body
+
+cglobal %1_h264_qpel16_mc33_10, 3,6,14
+    lea      r4, [r1+r2]
+    add      r1, 2
+    jmp %1_h264_qpel16_mc11_10_avx2_body
+
+cglobal %1_h264_qpel16_mc11_10, 3,6,14
+    mov      r4, r1
+%1_h264_qpel16_mc11_10_avx2_body:
+    PRELOAD_V
+    mova     m8, [pw_16_y]
+    pxor     m9, m9
+    mova    m10, [pw_pixel_max]
+    mov     r5d, 8
+.loop:
+    FILT_V_AVX2 m0, m1, m2, m3, m4, m5, m6, m7
+    H_FILT_INLINE_AVX2 r4, m11, m12, m13
+    pavgw    m0, m11
+    OP_YMM  [r0], m0
+    add      r1, r2
+
+    FILT_V_AVX2 m1, m2, m3, m4, m5, m6, m7, m0
+    H_FILT_INLINE_AVX2 r4+r2, m11, m12, m13
+    pavgw    m1, m11
+    OP_YMM  [r0+r2], m1
+    add      r1, r2
+
+    mova     m0, m2
+    mova     m1, m3
+    mova     m2, m4
+    mova     m3, m5
+    mova     m4, m6
+    lea      r0, [r0+2*r2]
+    lea      r4, [r4+2*r2]
+    dec     r5d
+    jg     .loop
+    RET
+%endmacro
+
+; Shared internal helper: vertical unrounded filter for 16x16 10-bit (cols -2..21)
+; In: r1=src, r2=stride, r5=buf (16 rows x 64 bytes, 32B aligned)
+; Clobbers: r3, r4, r6, m0..m9
+INIT_YMM avx2
+put_hv16_10_avx2:
+    lea      r3, [r1-4]
+    sub      r3, r2
+    sub      r3, r2            ; r3 = src - 2*stride - 4
+    mov      r6, r3            ; save base src for Pass 2
+    mov      r4, r5            ; cur buf row
+    mova     m9, [pad20]
+
+    ; Pass 1: cols -2..13 (16 pixels in YMM -> [buf + y*64 + 0])
+    movu     m0, [r3]
+    movu     m1, [r3+r2]
+    lea      r3, [r3+2*r2]
+    movu     m2, [r3]
+    movu     m3, [r3+r2]
+    lea      r3, [r3+2*r2]
+    movu     m4, [r3]
+    add      r3, r2
+    mov     r1d, 8             ; note: caller does not need r1 after put_hv16_10_avx2
+.loop_y:
+    movu     m5, [r3]
+    paddw    m0, m5
+    paddw    m6, m1, m4
+    paddw    m7, m2, m3
+    FILT_H2  m0, m6, m7
+    psubw    m0, m9
+    movu    [r4], m0
+
+    movu     m6, [r3+r2]
+    paddw    m1, m6
+    paddw    m7, m2, m5
+    paddw    m8, m3, m4
+    FILT_H2  m1, m7, m8
+    psubw    m1, m9
+    movu    [r4+64], m1
+
+    mova     m0, m2
+    mova     m1, m3
+    mova     m2, m4
+    mova     m3, m5
+    mova     m4, m6
+    lea      r3, [r3+2*r2]
+    add      r4, 128
+    dec     r1d
+    jg     .loop_y
+
+    ; Pass 2: cols 14..21 (8 pixels in XMM -> [buf + y*64 + 32])
+    lea      r3, [r6+32]
+    lea      r4, [r5+32]
+    movu    xm0, [r3]
+    movu    xm1, [r3+r2]
+    lea      r3, [r3+2*r2]
+    movu    xm2, [r3]
+    movu    xm3, [r3+r2]
+    lea      r3, [r3+2*r2]
+    movu    xm4, [r3]
+    add      r3, r2
+    mov     r1d, 8
+.loop_x:
+    movu    xm5, [r3]
+    vpaddw  xm0, xm0, xm5
+    vpaddw  xm6, xm1, xm4
+    vpaddw  xm7, xm2, xm3
+    vpsubw  xm0, xm0, xm6
+    vpsubw  xm6, xm6, xm7
+    vpsllw  xm6, xm6, 2
+    vpsubw  xm0, xm0, xm6
+    vpsllw  xm7, xm7, 4
+    vpaddw  xm0, xm0, xm7
+    vpsubw  xm0, xm0, xm9
+    mova   [r4], xm0
+
+    movu    xm6, [r3+r2]
+    vpaddw  xm1, xm1, xm6
+    vpaddw  xm7, xm2, xm5
+    vpaddw  xm8, xm3, xm4
+    vpsubw  xm1, xm1, xm7
+    vpsubw  xm7, xm7, xm8
+    vpsllw  xm7, xm7, 2
+    vpsubw  xm1, xm1, xm7
+    vpsllw  xm8, xm8, 4
+    vpaddw  xm1, xm1, xm8
+    vpsubw  xm1, xm1, xm9
+    mova   [r4+64], xm1
+
+    vmovdqa xm0, xm2
+    vmovdqa xm1, xm3
+    vmovdqa xm2, xm4
+    vmovdqa xm3, xm5
+    vmovdqa xm4, xm6
+    lea      r3, [r3+2*r2]
+    add      r4, 128
+    dec     r1d
+    jg     .loop_x
+    ret
+
+; Shared internal helper: horizontal unrounded filter for 16x16 10-bit (for mc21/mc23)
+; In: r4=src_h, r2=stride, r5=buf_h (16 rows x 64 bytes, 32B aligned)
+put_h16_10_avx2:
+    mov     r3d, 16
+    mov      r6, r5
+    mova     m6, [pad20]
+.nextrow:
+    movu     m2, [r4-4]
+    paddw    m2, [r4+6]
+    movu     m3, [r4-2]
+    paddw    m3, [r4+4]
+    movu     m4, [r4]
+    paddw    m4, [r4+2]
+    FILT_H2  m2, m3, m4
+    psubw    m2, m6
+    movu    [r6], m2
+    add      r6, 64
+    add      r4, r2
+    dec     r3d
+    jg .nextrow
+    ret
+
+%macro H16_HV2_STEP_AVX2 0 ; r1=row_ptr, m0=0, m7=pw_pixel_max, m8=tap1, m9=tap2, m10=tap3, m11=depad, m12=pd_65535 -> m1
+    movu     m1, [r1]
+    movu     m2, [r1+2]
+    movu     m3, [r1+4]
+    movu     m4, [r1+6]
+    movu     m5, [r1+8]
+    movu     m6, [r1+10]
+    pmaddwd  m1, m8
+    pmaddwd  m2, m8
+    pmaddwd  m3, m9
+    pmaddwd  m4, m9
+    pmaddwd  m5, m10
+    pmaddwd  m6, m10
+    paddd    m1, m11
+    paddd    m2, m11
+    paddd    m3, m5
+    paddd    m4, m6
+    paddd    m1, m3
+    paddd    m2, m4
+    psrad    m1, 10
+    psrad    m2, 10
+    pslld    m2, 16
+    pand     m1, m12
+    por      m1, m2
+    CLIPW    m1, m0, m7
+%endmacro
+
+%macro MC22_16_AVX2 1
+cglobal %1_h264_qpel16_mc22_10, 3,7,13, 1024
+    mov      r5, rsp
+    call put_hv16_10_avx2
+
+    mov     r3d, 16
+    pxor     m0, m0
+    mova     m7, [pw_pixel_max]
+    mova     m8, [tap1]
+    mova     m9, [tap2]
+    mova    m10, [tap3]
+    mova    m11, [depad]
+    mova    m12, [pd_65535]
+    mov      r1, rsp
+.h_loop:
+    H16_HV2_STEP_AVX2
+    OP_YMM  [r0], m1
+    add      r1, 64
+    add      r0, r2
+    dec     r3d
+    jg .h_loop
+    RET
+%endmacro
+
+%macro MC12_32_21_23_16_AVX2 1
+cglobal %1_h264_qpel16_mc32_10, 3,7,15, 2048
+    mov      r5, rsp
+    call put_hv16_10_avx2
+    mov     r4d, 6
+    jmp %1_h264_qpel16_mc12_10_avx2_body
+
+cglobal %1_h264_qpel16_mc21_10, 3,7,15, 2048
+    mov      r4, r1
+    lea      r5, [rsp+1024]
+    call put_h16_10_avx2
+    mov      r5, rsp
+    call put_hv16_10_avx2
+    mov     r4d, 1024
+    jmp %1_h264_qpel16_mc12_10_avx2_body
+
+cglobal %1_h264_qpel16_mc23_10, 3,7,15, 2048
+    lea      r4, [r1+r2]
+    lea      r5, [rsp+1024]
+    call put_h16_10_avx2
+    mov      r5, rsp
+    call put_hv16_10_avx2
+    mov     r4d, 1024
+    jmp %1_h264_qpel16_mc12_10_avx2_body
+
+cglobal %1_h264_qpel16_mc12_10, 3,7,15, 2048
+    mov      r5, rsp
+    call put_hv16_10_avx2
+    mov     r4d, 4
+%1_h264_qpel16_mc12_10_avx2_body:
+    mov     r3d, 16
+    pxor     m0, m0
+    mova     m7, [pw_pixel_max]
+    mova     m8, [tap1]
+    mova     m9, [tap2]
+    mova    m10, [tap3]
+    mova    m11, [depad]
+    mova    m12, [pd_65535]
+    mova    m13, [depad2]
+    mova    m14, [unpad]
+    mov      r1, rsp
+.h_loop:
+    H16_HV2_STEP_AVX2
+    movu     m3, [r1+r4]
+    paddw    m3, m13
+    psrlw    m3, 5
+    psubw    m3, m14
+    CLIPW    m3, m0, m7
+    pavgw    m1, m3
+    OP_YMM  [r0], m1
+    add      r1, 64
+    add      r0, r2
+    dec     r3d
+    jg .h_loop
+    RET
+%endmacro
+
+%macro ALL_10BIT_AVX2 1
+MC00_16_AVX2           %1
+MC20_16_AVX2           %1
+MC10_30_16_AVX2        %1
+MC02_16_AVX2           %1
+MC01_03_16_AVX2        %1
+MC11_31_13_33_16_AVX2  %1
+MC22_16_AVX2           %1
+MC12_32_21_23_16_AVX2  %1
+%endmacro
+
+INIT_YMM avx2
+%define OP_YMM movu
+ALL_10BIT_AVX2 put
+
+%define OP_YMM AVG_MOV_U
+ALL_10BIT_AVX2 avg
+
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL

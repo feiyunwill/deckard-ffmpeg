@@ -901,4 +901,448 @@ cglobal %1_h264_qpel16_h_lowpass_l2, 5, 6, 16 ; dst, src, src2, dstStride, src2S
 INIT_XMM ssse3
 QPEL16_H_LOWPASS_L2_OP put
 QPEL16_H_LOWPASS_L2_OP avg
+
+%if HAVE_AVX2_EXTERNAL
+
+SECTION_RODATA 32
+pw_5_y:  times 16 dw 5
+pw_16_y: times 16 dw 16
+
+SECTION .text
+
+; Store/average 2 packed 16-byte rows from ymm m0 ([row0 | row1]) to [%2] and [%2+%3]
+%macro STORE_2ROWS_AVX2 4 ; op, dst, stride, tmp_xmm
+    vextracti128  %4, m0, 1
+%ifidn %1, avg
+    pavgb         xm0, [%2]
+    pavgb         %4, [%2+%3]
+%endif
+    movu          [%2], xm0
+    movu          [%2+%3], %4
+%endmacro
+
+; Compute 16 horizontal 6-tap 8-bit H.264 halfpel samples from [%1] into %2 (16 words)
+%macro H16_ROW_AVX2 5 ; src_expr, dst_ym, t1, t2, t3 (m8=pw_5_y, m9=pw_16_y)
+    pmovzxbw      %2, [%1-2]
+    pmovzxbw      %3, [%1+3]
+    paddw         %2, %3
+    pmovzxbw      %3, [%1-1]
+    pmovzxbw      %4, [%1+2]
+    paddw         %3, %4
+    pmovzxbw      %4, [%1]
+    pmovzxbw      %5, [%1+1]
+    paddw         %4, %5
+    psllw         %4, 2
+    psubw         %4, %3
+    pmullw        %4, m8
+    paddw         %2, m9
+    paddw         %2, %4
+    psraw         %2, 5
+%endmacro
+
+%macro QPEL16_H_LOWPASS_AVX2 1
+cglobal %1_h264_qpel16_h_lowpass, 4,5,10 ; dst, src, dstStride, srcStride
+    mov          r4d, 8
+    mova          m8, [pw_5_y]
+    mova          m9, [pw_16_y]
+.loop:
+    H16_ROW_AVX2  r1,    m0, m1, m2, m3
+    H16_ROW_AVX2  r1+r3, m4, m5, m6, m7
+    packuswb      m0, m0, m4
+    vpermq        m0, m0, 0xD8
+    STORE_2ROWS_AVX2 %1, r0, r2, xm1
+    lea           r0, [r0+2*r2]
+    lea           r1, [r1+2*r3]
+    dec          r4d
+    jg         .loop
+    RET
+%endmacro
+
+%macro QPEL16_H_LOWPASS_L2_AVX2 1
+cglobal %1_h264_qpel16_h_lowpass_l2, 5,6,10 ; dst, src, src2, dstStride, src2Stride
+    mov          r5d, 8
+    mova          m8, [pw_5_y]
+    mova          m9, [pw_16_y]
+.loop:
+    H16_ROW_AVX2  r1,    m0, m1, m2, m3
+    H16_ROW_AVX2  r1+r3, m4, m5, m6, m7
+    packuswb      m0, m0, m4
+    vpermq        m0, m0, 0xD8
+    vextracti128 xm1, m0, 1
+    pavgb        xm0, [r2]
+    pavgb        xm1, [r2+r4]
+%ifidn %1, avg
+    pavgb        xm0, [r0]
+    pavgb        xm1, [r0+r3]
+%endif
+    movu        [r0], xm0
+    movu     [r0+r3], xm1
+    lea           r0, [r0+2*r3]
+    lea           r1, [r1+2*r3]
+    lea           r2, [r2+2*r4]
+    dec          r5d
+    jg         .loop
+    RET
+%endmacro
+
+%macro QPEL16_V_LOWPASS_AVX2 1
+cglobal %1_h264_qpel16_v_lowpass, 4,5,11 ; dst, src, dstStride, srcStride
+    sub           r1, r3
+    sub           r1, r3
+    mova          m8, [pw_5_y]
+    mova          m9, [pw_16_y]
+    pmovzxbw      m0, [r1]
+    pmovzxbw      m1, [r1+r3]
+    lea           r1, [r1+2*r3]
+    pmovzxbw      m2, [r1]
+    pmovzxbw      m3, [r1+r3]
+    lea           r1, [r1+2*r3]
+    pmovzxbw      m4, [r1]
+    add           r1, r3
+    mov          r4d, 8
+.loop:
+    pmovzxbw      m5, [r1]
+    paddw         m6, m2, m3
+    paddw         m7, m1, m4
+    paddw         m0, m0, m5
+    psllw         m6, 2
+    psubw         m6, m7
+    pmullw        m6, m8
+    paddw         m0, m9
+    paddw         m0, m6
+    psraw         m0, 5
+
+    pmovzxbw      m6, [r1+r3]
+    paddw         m7, m3, m4
+    paddw        m10, m2, m5
+    paddw         m1, m1, m6
+    psllw         m7, 2
+    psubw         m7, m10
+    pmullw        m7, m8
+    paddw         m1, m9
+    paddw         m1, m7
+    psraw         m1, 5
+
+    packuswb      m0, m0, m1
+    vpermq        m0, m0, 0xD8
+    STORE_2ROWS_AVX2 %1, r0, r2, xm7
+
+    mova          m0, m2
+    mova          m1, m3
+    mova          m2, m4
+    mova          m3, m5
+    mova          m4, m6
+    lea           r1, [r1+2*r3]
+    lea           r0, [r0+2*r2]
+    dec          r4d
+    jg         .loop
+    RET
+%endmacro
+
+%macro QPEL16_V_LOWPASS_L2_AVX2 1
+cglobal %1_h264_qpel16_v_lowpass_l2, 4,5,11 ; dst, src, src2, stride
+    sub           r1, r3
+    sub           r1, r3
+    mova          m8, [pw_5_y]
+    mova          m9, [pw_16_y]
+    pmovzxbw      m0, [r1]
+    pmovzxbw      m1, [r1+r3]
+    lea           r1, [r1+2*r3]
+    pmovzxbw      m2, [r1]
+    pmovzxbw      m3, [r1+r3]
+    lea           r1, [r1+2*r3]
+    pmovzxbw      m4, [r1]
+    add           r1, r3
+    mov          r4d, 8
+.loop:
+    pmovzxbw      m5, [r1]
+    paddw         m6, m2, m3
+    paddw         m7, m1, m4
+    paddw         m0, m0, m5
+    psllw         m6, 2
+    psubw         m6, m7
+    pmullw        m6, m8
+    paddw         m0, m9
+    paddw         m0, m6
+    psraw         m0, 5
+
+    pmovzxbw      m6, [r1+r3]
+    paddw         m7, m3, m4
+    paddw        m10, m2, m5
+    paddw         m1, m1, m6
+    psllw         m7, 2
+    psubw         m7, m10
+    pmullw        m7, m8
+    paddw         m1, m9
+    paddw         m1, m7
+    psraw         m1, 5
+
+    packuswb      m0, m0, m1
+    vpermq        m0, m0, 0xD8
+    vextracti128 xm7, m0, 1
+    pavgb        xm0, [r2]
+    pavgb        xm7, [r2+r3]
+%ifidn %1, avg
+    pavgb        xm0, [r0]
+    pavgb        xm7, [r0+r3]
+%endif
+    movu        [r0], xm0
+    movu     [r0+r3], xm7
+
+    mova          m0, m2
+    mova          m1, m3
+    mova          m2, m4
+    mova          m3, m5
+    mova          m4, m6
+    lea           r1, [r1+2*r3]
+    lea           r2, [r2+2*r3]
+    lea           r0, [r0+2*r3]
+    dec          r4d
+    jg         .loop
+    RET
+%endmacro
+
+%macro HV2_ROW_AVX2 4 ; tmp_expr, dst_ym, t1, t2
+    movu          %2, [%1]
+    paddw         %2, [%1+10]
+    movu          %3, [%1+2]
+    paddw         %3, [%1+8]
+    movu          %4, [%1+4]
+    paddw         %4, [%1+6]
+    psubw         %2, %3
+    psraw         %2, 2
+    psubw         %2, %3
+    paddsw        %2, %4
+    psraw         %2, 2
+    paddw         %2, %4
+    psraw         %2, 6
+%endmacro
+
+%macro QPEL16_HV2_LOWPASS_AVX2 1
+cglobal %1_h264_qpel16_hv2_lowpass, 3,4,7 ; dst, tmp, dstStride
+    mov          r3d, 8
+.loop:
+    HV2_ROW_AVX2  r1,    m0, m1, m2
+    HV2_ROW_AVX2  r1+48, m3, m4, m5
+    packuswb      m0, m0, m3
+    vpermq        m0, m0, 0xD8
+    STORE_2ROWS_AVX2 %1, r0, r2, xm6
+    add           r1, 96
+    lea           r0, [r0+2*r2]
+    dec          r3d
+    jg         .loop
+    RET
+%endmacro
+
+%macro PIXELS16_L2_SHIFT5_AVX2 1
+cglobal %1_pixels16_l2_shift5, 4,5,3 ; dst, src16, src8, dstStride
+    mov          r4d, 8
+.loop:
+    movu          m0, [r1]
+    movu          m1, [r1+48]
+    psraw         m0, 5
+    psraw         m1, 5
+    packuswb      m0, m0, m1
+    vpermq        m0, m0, 0xD8
+    vextracti128 xm1, m0, 1
+    pavgb        xm0, [r2]
+    pavgb        xm1, [r2+16]
+%ifidn %1, avg
+    pavgb        xm0, [r0]
+    pavgb        xm1, [r0+r3]
+%endif
+    movu        [r0], xm0
+    movu     [r0+r3], xm1
+    add           r1, 96
+    add           r2, 32
+    lea           r0, [r0+2*r3]
+    dec          r4d
+    jg         .loop
+    RET
+%endmacro
+
+INIT_YMM avx2
+QPEL16_H_LOWPASS_AVX2    put
+QPEL16_H_LOWPASS_AVX2    avg
+QPEL16_H_LOWPASS_L2_AVX2 put
+QPEL16_H_LOWPASS_L2_AVX2 avg
+QPEL16_V_LOWPASS_AVX2    put
+QPEL16_V_LOWPASS_AVX2    avg
+QPEL16_V_LOWPASS_L2_AVX2 put
+QPEL16_V_LOWPASS_L2_AVX2 avg
+QPEL16_HV2_LOWPASS_AVX2  put
+QPEL16_HV2_LOWPASS_AVX2  avg
+PIXELS16_L2_SHIFT5_AVX2  put
+PIXELS16_L2_SHIFT5_AVX2  avg
+
+; void ff_put_h264_qpel16_hv1_lowpass_avx2(int16_t *tmp, const uint8_t *src, ptrdiff_t srcStride)
+; Computes 16x24 int16_t vertical intermediates (+16 rounded, stride 48 bytes/row)
+; Pass 1: cols 0..15 (16 pixels in YMM); Pass 2: cols 16..23 (8 pixels in XMM)
+cglobal put_h264_qpel16_hv1_lowpass, 3,6,11 ; tmp, src, srcStride
+    lea           r3, [r1-2]
+    sub           r3, r2
+    sub           r3, r2            ; r3 = src - 2*srcStride - 2
+    mov           r4, r0            ; save tmp
+    mov           r1, r3            ; save base src for Pass 2
+    mova          m8, [pw_5_y]
+    mova          m9, [pw_16_y]
+
+    ; Pass 1: 16 columns in YMM
+    pmovzxbw      m0, [r3]
+    pmovzxbw      m1, [r3+r2]
+    lea           r3, [r3+2*r2]
+    pmovzxbw      m2, [r3]
+    pmovzxbw      m3, [r3+r2]
+    lea           r3, [r3+2*r2]
+    pmovzxbw      m4, [r3]
+    add           r3, r2
+    mov          r5d, 8
+.loop_y:
+    pmovzxbw      m5, [r3]
+    paddw         m6, m2, m3
+    paddw         m7, m1, m4
+    paddw         m0, m0, m5
+    psllw         m6, 2
+    psubw         m6, m7
+    pmullw        m6, m8
+    paddw         m0, m9
+    paddw         m0, m6
+    movu        [r0], m0
+
+    pmovzxbw      m6, [r3+r2]
+    paddw         m7, m3, m4
+    paddw        m10, m2, m5
+    paddw         m1, m1, m6
+    psllw         m7, 2
+    psubw         m7, m10
+    pmullw        m7, m8
+    paddw         m1, m9
+    paddw         m1, m7
+    movu     [r0+48], m1
+
+    mova          m0, m2
+    mova          m1, m3
+    mova          m2, m4
+    mova          m3, m5
+    mova          m4, m6
+    lea           r3, [r3+2*r2]
+    add           r0, 96
+    dec          r5d
+    jg       .loop_y
+
+    ; Pass 2: columns 16..23 in XMM (exact same memory footprint as upstream 3rd pass)
+    lea           r3, [r1+16]
+    lea           r0, [r4+32]
+    vpmovzxbw    xm0, [r3]
+    vpmovzxbw    xm1, [r3+r2]
+    lea           r3, [r3+2*r2]
+    vpmovzxbw    xm2, [r3]
+    vpmovzxbw    xm3, [r3+r2]
+    lea           r3, [r3+2*r2]
+    vpmovzxbw    xm4, [r3]
+    add           r3, r2
+    mov          r5d, 8
+.loop_x:
+    vpmovzxbw    xm5, [r3]
+    vpaddw       xm6, xm2, xm3
+    vpaddw       xm7, xm1, xm4
+    vpaddw       xm0, xm0, xm5
+    vpsllw       xm6, xm6, 2
+    vpsubw       xm6, xm6, xm7
+    vpmullw      xm6, xm6, xm8
+    vpaddw       xm0, xm0, xm9
+    vpaddw       xm0, xm0, xm6
+    movu        [r0], xm0
+
+    vpmovzxbw    xm6, [r3+r2]
+    vpaddw       xm7, xm3, xm4
+    vpaddw      xm10, xm2, xm5
+    vpaddw       xm1, xm1, xm6
+    vpsllw       xm7, xm7, 2
+    vpsubw       xm7, xm7, xm10
+    vpmullw      xm7, xm7, xm8
+    vpaddw       xm1, xm1, xm9
+    vpaddw       xm1, xm1, xm7
+    movu     [r0+48], xm1
+
+    vmovdqa      xm0, xm2
+    vmovdqa      xm1, xm3
+    vmovdqa      xm2, xm4
+    vmovdqa      xm3, xm5
+    vmovdqa      xm4, xm6
+    lea           r3, [r3+2*r2]
+    add           r0, 96
+    dec          r5d
+    jg       .loop_x
+    RET
+
+; Fused 8x8 vertical l2 in VEX XMM (eliminates temp[64] stack buffer & pixels8x8_l2 pass on mc01/mc03)
+%macro QPEL8_V_LOWPASS_L2_AVX2 1
+cglobal %1_h264_qpel8_v_lowpass_l2, 4,5,11 ; dst, src, src2, stride
+    sub           r1, r3
+    sub           r1, r3
+    mova          m8, [pw_5_y]
+    mova          m9, [pw_16_y]
+    pmovzxbw      m0, [r1]
+    pmovzxbw      m1, [r1+r3]
+    lea           r1, [r1+2*r3]
+    pmovzxbw      m2, [r1]
+    pmovzxbw      m3, [r1+r3]
+    lea           r1, [r1+2*r3]
+    pmovzxbw      m4, [r1]
+    add           r1, r3
+    mov          r4d, 4
+.loop:
+    pmovzxbw      m5, [r1]
+    paddw         m6, m2, m3
+    paddw         m7, m1, m4
+    paddw         m0, m0, m5
+    psllw         m6, 2
+    psubw         m6, m7
+    pmullw        m6, m8
+    paddw         m0, m9
+    paddw         m0, m6
+    psraw         m0, 5
+
+    pmovzxbw      m6, [r1+r3]
+    paddw         m7, m3, m4
+    paddw        m10, m2, m5
+    paddw         m1, m1, m6
+    psllw         m7, 2
+    psubw         m7, m10
+    pmullw        m7, m8
+    paddw         m1, m9
+    paddw         m1, m7
+    psraw         m1, 5
+
+    packuswb      m0, m0, m1
+    movq          m7, [r2]
+    movhps        m7, [r2+r3]
+    pavgb         m0, m7
+%ifidn %1, avg
+    movq          m7, [r0]
+    movhps        m7, [r0+r3]
+    pavgb         m0, m7
+%endif
+    movq        [r0], m0
+    movhps   [r0+r3], m0
+
+    mova          m0, m2
+    mova          m1, m3
+    mova          m2, m4
+    mova          m3, m5
+    mova          m4, m6
+    lea           r1, [r1+2*r3]
+    lea           r2, [r2+2*r3]
+    lea           r0, [r0+2*r3]
+    dec          r4d
+    jg         .loop
+    RET
+%endmacro
+
+INIT_XMM avx2
+QPEL8_V_LOWPASS_L2_AVX2  put
+QPEL8_V_LOWPASS_L2_AVX2  avg
+
+%endif ; HAVE_AVX2_EXTERNAL
 %endif
