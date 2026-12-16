@@ -24,19 +24,13 @@
 %define MAX_PB_SIZE 128
 %define ROWS 2
 
-SECTION_RODATA
+SECTION_RODATA 32
 
-pw_1: times 2 dw 1
+pw_1: times 16 dw 1
 
 ; DMVR SAD is only calculated on even rows to reduce complexity
 ; Additionally the only valid sizes are 8x16, 16x8, and 16x16
 SECTION .text
-
-%macro MIN_MAX_SAD 3
-    pminuw           %3, %2, %1
-    pmaxuw           %1, %2, %1
-    psubusw          %1, %1, %3
-%endmacro
 
 %macro HORIZ_ADD 3  ; xm0, xm1, m1
     vextracti128     %1, %3, q0001  ;        3        2      1          0
@@ -52,82 +46,85 @@ SECTION .text
 
 INIT_YMM avx2
 
-cglobal vvc_sad, 6, 9, 5, src1, src2, dx, dy, block_w, block_h, off1, off2, row_idx
+; int ff_vvc_sad_avx2(const int16_t *src1, const int16_t *src2,
+;                     int dx, int dy, int block_w, int block_h)
+; Simplified offsets:
+;   src1 += (dy << 8) + dx * 2
+;   src2 += ((4 - dy) << 8) - dx * 2 + 8
+; Zero callee-saved GPRs and zero callee-saved XMMs on Win64 & UNIX64.
+cglobal vvc_sad, 6, 6, 6, src1, src2, dx, dy, block_w, block_h
     movsxdifnidn    dxq, dxd
     movsxdifnidn    dyq, dyd
 
-    sub             dxq, 2
-    sub             dyq, 2
+    shl             dyq, 8
+    lea           src1q, [src1q + dyq]
+    lea           src1q, [src1q + dxq * 2]
+    neg             dyq
+    neg             dxq
+    lea           src2q, [src2q + dyq + 4 * 256 + 8]
+    lea           src2q, [src2q + dxq * 2]
 
-    mov             off1q, 2
-    mov             off2q, 2
+    pxor             m5, m5
+    cmp        block_wd, 16
+    je .sad_16
 
-    add             off1q, dyq
-    sub             off2q, dyq
+    ; block_w == 8, block_h == 16 (8 even rows = 4 YMM pairs, zero pmaddwd in loop)
+.loop_8:
+    movu            xm0, [src1q]
+    vinserti128      m0, m0, [src1q + MAX_PB_SIZE * ROWS * 2], 1
+    movu            xm1, [src2q]
+    vinserti128      m1, m1, [src2q + MAX_PB_SIZE * ROWS * 2], 1
+    psubw            m0, m1
+    pabsw            m0, m0
 
-    shl             off1q, 7
-    shl             off2q, 7
+    movu            xm2, [src1q + 2 * MAX_PB_SIZE * ROWS * 2]
+    vinserti128      m2, m2, [src1q + 3 * MAX_PB_SIZE * ROWS * 2], 1
+    movu            xm3, [src2q + 2 * MAX_PB_SIZE * ROWS * 2]
+    vinserti128      m3, m3, [src2q + 3 * MAX_PB_SIZE * ROWS * 2], 1
+    psubw            m2, m3
+    pabsw            m2, m2
 
-    add             off1q, dxq
-    sub             off2q, dxq
+    paddw            m0, m2
+    paddw            m5, m0
 
-    lea             src1q, [src1q + off1q * 2 + 2 * 2]
-    lea             src2q, [src2q + off2q * 2 + 2 * 2]
+    add           src1q, 4 * MAX_PB_SIZE * ROWS * 2
+    add           src2q, 4 * MAX_PB_SIZE * ROWS * 2
+    sub        block_hd, 8
+    jg .loop_8
 
-    pxor               m3, m3
-    vpbroadcastd       m4, [pw_1]
-
-    cmp          block_wd, 16
-    je         vvc_sad_16
-
-    vvc_sad_8:
-        .loop_height:
-        movu              xm0, [src1q]
-        vinserti128        m0, m0, [src1q + MAX_PB_SIZE * ROWS * 2], 1
-        movu              xm1, [src2q]
-        vinserti128        m1, m1, [src2q + MAX_PB_SIZE * ROWS * 2], 1
-
-        MIN_MAX_SAD        m1, m0, m2
-        pmaddwd            m1, m4
-        paddd              m3, m1
-
-        add         src1q, 2 * MAX_PB_SIZE * ROWS * 2
-        add         src2q, 2 * MAX_PB_SIZE * ROWS * 2
-
-        sub      block_hd, 4
-        jg   .loop_height
-
-        HORIZ_ADD     xm0, xm3, m3
-        movd          eax, xm0
+    pmaddwd          m5, [pw_1]
+    HORIZ_ADD       xm0, xm5, m5
+    movd            eax, xm0
     RET
 
-    vvc_sad_16:
-        sar      block_wd, 4
-        .loop_height:
-        mov         off1q, src1q
-        mov         off2q, src2q
-        mov      row_idxd, block_wd
+    ; block_w == 16, block_h == 8 or 16 (4 or 8 even rows, 4 rows per iter)
+.sad_16:
+.loop_16:
+    movu             m0, [src1q + 0 * MAX_PB_SIZE * ROWS * 2]
+    movu             m1, [src1q + 1 * MAX_PB_SIZE * ROWS * 2]
+    movu             m2, [src1q + 2 * MAX_PB_SIZE * ROWS * 2]
+    movu             m3, [src1q + 3 * MAX_PB_SIZE * ROWS * 2]
+    psubw            m0, [src2q + 0 * MAX_PB_SIZE * ROWS * 2]
+    psubw            m1, [src2q + 1 * MAX_PB_SIZE * ROWS * 2]
+    psubw            m2, [src2q + 2 * MAX_PB_SIZE * ROWS * 2]
+    psubw            m3, [src2q + 3 * MAX_PB_SIZE * ROWS * 2]
+    pabsw            m0, m0
+    pabsw            m1, m1
+    pabsw            m2, m2
+    pabsw            m3, m3
+    paddw            m0, m1
+    paddw            m2, m3
+    paddw            m0, m2
+    paddw            m5, m0
 
-        .loop_width:
-            movu               m0, [src1q]
-            movu               m1, [src2q]
-            MIN_MAX_SAD        m1, m0, m2
-            pmaddwd            m1, m4
-            paddd              m3, m1
+    add           src1q, 4 * MAX_PB_SIZE * ROWS * 2
+    add           src2q, 4 * MAX_PB_SIZE * ROWS * 2
+    sub        block_hd, 8
+    jg .loop_16
 
-            add             src1q, 32
-            add             src2q, 32
-            dec          row_idxd
-            jg        .loop_width
-
-        lea         src1q, [off1q + ROWS * MAX_PB_SIZE * 2]
-        lea         src2q, [off2q + ROWS * MAX_PB_SIZE * 2]
-
-        sub      block_hd, 2
-        jg   .loop_height
-
-        HORIZ_ADD     xm0, xm3, m3
-        movd          eax, xm0
+    pmaddwd          m5, [pw_1]
+    HORIZ_ADD       xm0, xm5, m5
+    movd            eax, xm0
     RET
 
 %endif
