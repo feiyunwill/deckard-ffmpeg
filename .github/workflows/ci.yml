@@ -31,12 +31,12 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,aac,mp3,opus,vorbis,flac,pcm_s16le \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,aac,mp3,opus,vorbis,flac,pcm_s16le \
             --enable-encoder=rawvideo,prores_ks,pcm_s16le \
             --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav \
             --enable-muxer=mp4,mov,matroska,rawvideo,null \
             --enable-parser=h264,hevc,vvc,vp9,av1,aac,opus \
-            --enable-filter=scale,format,null,anull
+            --enable-filter=scale,format,null,anull,gblur,blend
       - name: Build FFmpeg & checkasm
         run: make -C build -j$(nproc) ffmpeg ffprobe tests/checkasm/checkasm
       - name: Verify LGPL-2.1+ license & run full checkasm
@@ -88,14 +88,15 @@ jobs:
               --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil \
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
-              --enable-decoder=h264,hevc,vvc,vp9 \
+              --enable-decoder=h264,hevc,vvc,vp9,apv,bitpacked,vc1 \
               --enable-encoder=rawvideo \
               --enable-demuxer=mov,matroska \
               --enable-muxer=rawvideo,null \
               --enable-parser=h264,hevc,vvc,vp9 \
-              --enable-filter=null
+              --enable-filter=null,scale,gblur,blend
             make -j$(nproc) ffmpeg tests/checkasm/checkasm
           )
+          echo "=== Linux CI CPU: $CPU_MODEL ==="
           python3 - << 'PYEOF'
           import subprocess, re, statistics
 
@@ -103,13 +104,28 @@ jobs:
           DK = "./build/tests/checkasm/checkasm"
 
           suites = [
-              ("hevc_sao", None, r"hevc_sao_(band|edge)_(16|32|48|64)_(8|10|12)_avx2$"),
-              ("vvc_sao",  None, r"vvc_sao_(band|edge)_(64|128)_(8|10|12)_avx2$"),
-              ("vvc_alf",  "*alf_filter*", r"vvc_alf_filter_(luma|chroma)_(16x16|32x32|64x64|128x128)_(8|10|12)_avx2$"),
-              ("hevc_pel", "*32_8", r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)32_8_avx2$"),
-              ("hevc_pel", "*16_10", r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)16_10_avx2$"),
-              ("vp9dsp",   "*8tap_smooth_32*", r"vp9_(put|avg)_8tap_smooth_32(h|v|hv)_(8|10|12)bpp_avx2$"),
-              ("vp9dsp",   "*8tap_smooth_64*", r"vp9_(put|avg)_8tap_smooth_64(h|v|hv)_(8|10|12)bpp_avx2$"),
+              # Phase 7 Same-ISA AVX2-vs-AVX2 suite
+              ("hevc_sao",     None,               r"hevc_sao_(band|edge)_(16|32|48|64)_(8|10|12)_avx2$"),
+              ("vvc_sao",      None,               r"vvc_sao_(band|edge)_(64|128)_(8|10|12)_avx2$"),
+              ("vvc_alf",      "*alf_filter*",     r"vvc_alf_filter_(luma|chroma)_(16x16|32x32|64x64|128x128)_(8|10|12)_avx2$"),
+              ("hevc_pel",     "*32_8",            r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)32_8_avx2$"),
+              ("hevc_pel",     "*16_10",           r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)16_10_avx2$"),
+              ("vp9dsp",       "*8tap_smooth_32*", r"vp9_(put|avg)_8tap_smooth_32(h|v|hv)_(8|10|12)bpp_avx2$"),
+              ("vp9dsp",       "*8tap_smooth_64*", r"vp9_(put|avg)_8tap_smooth_64(h|v|hv)_(8|10|12)bpp_avx2$"),
+              # Phase 8 "Hall of Fame" Same-ISA AVX2-vs-AVX2 suite (12 commits)
+              ("vp9dsp",       "*tm_32x32*",       r"vp9_tm_32x32_8bpp_avx2$"),
+              ("vp9dsp",       "vp9_inv_dct_dct_*_add_8", r"vp9_inv_dct_dct_(8x8_sub[1248]|16x16_sub(1|2|4|16)|32x32_sub(1|2|32))_add_8_avx2$"),
+              ("h264pred",     "*tm_vp8*",         r"pred16x16_tm_vp8_avx2$"),
+              ("hevc_pel",     "*_bi_v*",          r"put_hevc_(qpel|epel)_bi_v(32|48|64)_8_avx2$|put_hevc_(qpel|epel)_bi_v(16|24|32|48|64)_10_avx2$"),
+              ("apv_dsp",      None,               r"decode_transquant_10_avx2$"),
+              ("bitpackeddec", None,               r"bitpacked_unpack_yuv422p10_avx2$"),
+              ("vc1dsp",       "*inv_trans_8x8*",  r"vc1_inv_trans_8x8_avx2$"),
+              ("sw_ops",       "u8_scale*",        r"u8_scale_xyz_x86_avx2$"),
+              ("vvc_mc",       "sad_*",            r"sad_(16x16|16x8|8x16)_avx2$"),
+              ("vvc_pred",     "*planar*",         r"vvc_pred_planar_(4x4|8x8|16x16|32x32|64x64)_8_avx2$"),
+              ("vvc_alf",      "vvc_alf_classify_*", r"vvc_alf_classify_(32x32|64x64|128x128)_(8|10|12)_avx2$"),
+              ("vf_gblur",     None,               r"(verti|horiz)_slice_avx(2|512)$"),
+              ("vf_blend",     None,               r"^(addition|and|average|darken|difference|extremity|grainextract|grainmerge|hardmix|lighten|multiply|negation|or|phoenix|screen|subtract|xor)(_16)?_avx2$"),
           ]
 
           def run_bench(exe, test, fn_pat):
@@ -125,6 +141,7 @@ jobs:
               return res
 
           summary_lines = []
+          regressions = []
           for test, fn_pat, regex in suites:
               up_runs, dk_runs = [], []
               for _ in range(3):
@@ -132,19 +149,24 @@ jobs:
                   dk_runs.append(run_bench(DK, test, fn_pat))
               keys = sorted(k for k in up_runs[0] if re.search(regex, k) and k in dk_runs[0])
               print(f"\n=== Same-ISA AVX2-vs-AVX2: {test} ({fn_pat or 'all'}) ===")
-              print(f"{'Kernel (Exact Same AVX2 ISA)':<46} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
-              print("-" * 78)
+              print(f"{'Kernel (Exact Same ISA)':<48} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
+              print("-" * 80)
               best_k, best_sp = "", 0.0
               for k in keys:
                   u = statistics.median(r[k] for r in up_runs)
                   d = statistics.median(r[k] for r in dk_runs)
                   sp = u / d if d > 0 else 0.0
-                  print(f"{k:<46} {u:10.1f} {d:10.1f} {sp:8.2f}x")
+                  flag = "  <-- CHECK" if sp < 0.98 else ""
+                  print(f"{k:<48} {u:10.1f} {d:10.1f} {sp:8.2f}x{flag}")
+                  if sp < 0.98:
+                      regressions.append(f"{test}:{k}={sp:.2f}x")
                   if sp > best_sp:
                       best_sp, best_k = sp, k
               if best_k:
                   summary_lines.append(f"{best_k}={best_sp:.2f}x")
           print("::notice title=Same-ISA AVX2-vs-AVX2 Peak Wins (Linux GCC Zero-PGO)::" + " | ".join(summary_lines))
+          if regressions:
+              print("::warning title=Same-ISA Kernels Below 0.98x::" + " | ".join(regressions))
           PYEOF
           # Real-footage 4K HEVC 10-bit HDR10 & 8-bit 1T Zero-PGO Upstream-vs-Deckard decode benchmark
           curl -fsSL -o /tmp/jf_4k_hevc_hdr10.mp4 "https://repo.jellyfin.org/test-videos/HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4"
