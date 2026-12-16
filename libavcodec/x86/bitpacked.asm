@@ -42,15 +42,23 @@ input_mask_avx512icl: dq 0x000000ffffffffff
 tail_mask_avx512icl:  dq 0x00000000000fffff
 
 ALIGN 32
-unpack_shuf_avx2:
-    db 1,0, 2,1, 3,2, 4,3, 6,5, 7,6, 8,7, 9,8
-    db 5,4, 6,5, 7,6, 8,7, 10,9, 11,10, 12,11, 13,12
-u_shuf_ymm:
-    db 0,1, 8,9, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-    db 0,1, 8,9, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-v_shuf_ymm:
-    db 4,5, 12,13, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-    db 4,5, 12,13, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+shuf_y_m0_avx2:
+    db  2, 1,  4, 3,  7, 6,  9, 8, -1,-1,-1,-1,-1,-1,-1,-1
+    db  6, 5,  8, 7, 11,10, 13,12, -1,-1,-1,-1,-1,-1,-1,-1
+shuf_y_m1_avx2:
+    db -1,-1,-1,-1,-1,-1,-1,-1,  4, 3,  6, 5,  9, 8, 11,10
+    db -1,-1,-1,-1,-1,-1,-1,-1,  8, 7, 10, 9, 13,12, 15,14
+shuf_uv_m0_avx2:
+    db  1, 0,  6, 5, -1,-1,-1,-1,  3, 2,  8, 7, -1,-1,-1,-1
+    db  5, 4, 10, 9, -1,-1,-1,-1,  7, 6, 12,11, -1,-1,-1,-1
+shuf_uv_m1_avx2:
+    db -1,-1,-1,-1,  3, 2,  8, 7, -1,-1,-1,-1,  5, 4, 10, 9
+    db -1,-1,-1,-1,  7, 6, 12,11, -1,-1,-1,-1,  9, 8, 14,13
+mult_y_avx2:
+    times 8 dw 4, 64
+mult_uv_avx2:
+    dw 1, 1, 1, 1, 16, 16, 16, 16
+    dw 1, 1, 1, 1, 16, 16, 16, 16
 
 unpack_shuf: db 1,0, 2,1, 3,2, 4,3, 6,5, 7,6, 8,7, 9,8
 unpack_mult: dw 1,4,16,64, 1,4,16,64
@@ -66,7 +74,7 @@ SECTION .text
 ; Form four big-endian 16-bit windows per five input bytes. Multiplication by
 ; 1, 4, 16 and 64 aligns all four samples for a common six-bit right shift.
 INIT_XMM ssse3
-cglobal bitpacked_unpack_yuv422p10, 5, 5, 8, src, y, u, v, w
+cglobal bitpacked_unpack_yuv422p10, 5, 5, 10, src, y, u, v, w
     movsxdifnidn wq, wd
     lea            yq, [yq+2*wq]
     add            uq, wq
@@ -117,88 +125,75 @@ cglobal bitpacked_unpack_yuv422p10, 5, 5, 8, src, y, u, v, w
     RET
 
 %if HAVE_AVX2_EXTERNAL
-%macro unpack_16 0
-    ; m0 contains the first and third 10-byte groups; m1 the second and fourth.
-    movu           m0, [srcq]
-    movq           xm1, [srcq+10]
-    pinsrw         xm1, [srcq+18], 4
-    movq           xm2, [srcq+30]
-    pinsrw         xm2, [srcq+38], 4
-    vinserti128    m1, m1, xm2, 1
-
-    pshufb         m0, m4
-    pshufb         m1, m5
-    pmullw         m0, m6
-    pmullw         m1, m6
-    psrlw          m0, 6
-    psrlw          m1, 6
-
-    pshufb         m2, m0, m7
-    pshufb         m3, m1, m7
-    punpcklqdq     m2, m3
-    movu           [yq], m2
-
-    pshufb         m2, m0, [u_shuf_ymm]
-    pshufb         m3, m1, [u_shuf_ymm]
-    punpckldq      m2, m3
-    vpermq         m2, m2, 0xd8
-    movu           [uq], xm2
-
-    pshufb         m2, m0, [v_shuf_ymm]
-    pshufb         m3, m1, [v_shuf_ymm]
-    punpckldq      m2, m3
-    vpermq         m2, m2, 0xd8
-    movu           [vq], xm2
-
-    add            srcq, 40
-    add            yq, 32
-    add            uq, 16
-    add            vq, 16
-%endmacro
-
 INIT_YMM avx2
-cglobal bitpacked_unpack_yuv422p10, 5, 5, 8, src, y, u, v, w
-    mova           m4, [unpack_shuf_avx2]
-    VBROADCASTI128 m5, [unpack_shuf]
-    VBROADCASTI128 m6, [unpack_mult]
-    VBROADCASTI128 m7, [y_shuf]
-
-    sub            wd, 16
-    jl             .tail
-.loop:
-    unpack_16
-    sub            wd, 16
-    jge            .loop
-
-.tail:
-    add            wd, 16
-    jz             .ret
+cglobal bitpacked_unpack_yuv422p10, 5, 5, 10, src, y, u, v, w
+    test           wd, 8
+    jz             .setup
     movq           xm0, [srcq]
     pinsrw         xm0, [srcq+8], 4
     movq           xm1, [srcq+10]
     pinsrw         xm1, [srcq+18], 4
     vinserti128    m0, m0, xm1, 1
-
+    VBROADCASTI128 m5, [unpack_shuf]
+    VBROADCASTI128 m6, [unpack_mult]
+    VBROADCASTI128 m7, [y_shuf]
     pshufb         m0, m5
     pmullw         m0, m6
     psrlw          m0, 6
-
     pshufb         m1, m0, m7
     vextracti128   xm2, m1, 1
     punpcklqdq     xm1, xm2
     movu           [yq], xm1
-
     VBROADCASTI128 m3, [u_shuf]
     pshufb         m1, m0, m3
     vextracti128   xm2, m1, 1
     punpckldq      xm1, xm2
     movq           [uq], xm1
-
     VBROADCASTI128 m3, [v_shuf]
     pshufb         m1, m0, m3
     vextracti128   xm2, m1, 1
     punpckldq      xm1, xm2
     movq           [vq], xm1
+    add            srcq, 20
+    add            yq, 16
+    add            uq, 8
+    add            vq, 8
+    sub            wd, 8
+    jz             .ret
+
+.setup:
+    movsxdifnidn   wq, wd
+    lea            yq, [yq+2*wq]
+    add            uq, wq
+    add            vq, wq
+    neg            wq
+    mova           m4, [shuf_y_m0_avx2]
+    mova           m5, [shuf_y_m1_avx2]
+    mova           m6, [shuf_uv_m0_avx2]
+    mova           m7, [shuf_uv_m1_avx2]
+    mova           m8, [mult_y_avx2]
+    mova           m9, [mult_uv_avx2]
+
+.loop:
+    movu           m0, [srcq]
+    movu           m1, [srcq+8]
+    pshufb         m2, m0, m4
+    pshufb         m3, m1, m5
+    por            m2, m3
+    pmullw         m2, m8
+    psrlw          m2, 6
+    movu           [yq+2*wq], m2
+    pshufb         m0, m6
+    pshufb         m1, m7
+    por            m0, m1
+    pmullw         m0, m9
+    psrlw          m0, 6
+    vpermq         m0, m0, q3120
+    movu           [uq+wq], xm0
+    vextracti128   [vq+wq], m0, 1
+    add            srcq, 40
+    add            wq, 16
+    jl             .loop
 
 .ret:
     RET
