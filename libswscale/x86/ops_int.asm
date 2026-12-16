@@ -712,27 +712,9 @@ IF Z,   pmull%1 %4, %6
 IF W,   pmull%1 %5, %6
 %endmacro
 
-%macro scale8 5 ; mx, my, mz, mw, k
-IF X,   mova m8,  %1
-IF Y,   mova m9,  %2
-IF Z,   mova m10, %3
-IF W,   mova m11, %4
-IF X,   punpcklbw %1,  m15
-IF Y,   punpcklbw %2,  m15
-IF Z,   punpcklbw %3,  m15
-IF W,   punpcklbw %4,  m15
-IF X,   punpckhbw m8,  m15
-IF Y,   punpckhbw m9,  m15
-IF Z,   punpckhbw m10, m15
-IF W,   punpckhbw m11, m15
-        pmull4 w, %1, %2, %3,  %4,  m12
-        pmull4 w, m8, m9, m10, m11, m12
-IF X,   packuswb %1, m8
-IF Y,   packuswb %2, m9
-IF Z,   packuswb %3, m10
-IF W,   packuswb %4, m11
-%endmacro
-
+; SWS_UOP_SCALE guarantees x * k <= 255 for SWS_PIXEL_U8, so there is never
+; a carry from the low byte into the high byte of a 16-bit word:
+; (a + 256*b) * k = (a*k) + 256*(b*k) via a single native pmullw per register.
 %macro SCALE 0
         LOAD_CONT tmp0q
 %if BITS == 8
@@ -742,9 +724,8 @@ IF W,   packuswb %4, m11
         movd xm12, [implq + SwsOpImpl.priv]
         SPLATW m12, xm12, 0
 %endif
-        pxor m15, m15
-        scale8 mx,  my,  mz,  mw,  m12
-IF1 V2, scale8 mx2, my2, mz2, mw2, m12
+        pmull4 w, mx,  my,  mz,  mw,  m12
+IF1 V2, pmull4 w, mx2, my2, mz2, mw2, m12
 %else
         vpbroadcastx m12, [implq + SwsOpImpl.priv]
         pmull4 x, mx,  my,  mz,  mw,  m12
