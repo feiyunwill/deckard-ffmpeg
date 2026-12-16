@@ -1852,32 +1852,32 @@ cglobal vp9_ipred_h_32x32, 3, 5, 6, dst, stride, l
     jge .loop
     RET
 
-cglobal vp9_ipred_tm_32x32, 4, 4, 8, dst, stride, l, a
-    vpbroadcastd            m0, [aq-1]
-    mova                    m7, [aq]
-    pxor                    m1, m1
-    vpbroadcastd            m4, [pw_m255]
-    mov                    r3d, 15
-    vpbroadcastd            m5, [pw_m256]
-    pshufb                  m0, m5
-    punpcklbw               m6, m7, m1
-    punpckhbw               m7, m1
-    psubw                   m6, m0
-    psubw                   m7, m0
+cglobal vp9_ipred_tm_32x32, 4, 5, 4, dst, stride, l, a
+    mova                    m2, [aq]
+    vpbroadcastb            m3, [aq-1]
+    lea                     r4, [strideq*3]
+    psubusb                 m1, m2, m3
+    psubusb                 m2, m3, m2
+    mov                    r3d, 28
 .loop:
-    vpbroadcastd            m3, [lq+r3*2]
-    pshufb                  m2, m3, m4
-    pshufb                  m3, m5
-    paddw                   m0, m2, m6
-    paddw                   m2, m7
-    paddw                   m1, m3, m6
-    paddw                   m3, m7
-    packuswb                m0, m2
-    packuswb                m1, m3
+    vpbroadcastb            m0, [lq+r3q+3]
+    vpbroadcastb            m3, [lq+r3q+2]
+    paddusb                 m0, m1
+    paddusb                 m3, m1
+    psubusb                 m0, m2
+    psubusb                 m3, m2
     mova      [dstq+strideq*0], m0
-    mova      [dstq+strideq*1], m1
-    lea                   dstq, [dstq+strideq*2]
-    dec                    r3d
+    mova      [dstq+strideq*1], m3
+    vpbroadcastb            m0, [lq+r3q+1]
+    vpbroadcastb            m3, [lq+r3q+0]
+    paddusb                 m0, m1
+    paddusb                 m3, m1
+    psubusb                 m0, m2
+    psubusb                 m3, m2
+    mova      [dstq+strideq*2], m0
+    mova      [dstq+r4       ], m3
+    lea                   dstq, [dstq+strideq*4]
+    sub                    r3d, 4
     jge .loop
     RET
 
