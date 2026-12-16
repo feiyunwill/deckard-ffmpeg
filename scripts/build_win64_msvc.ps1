@@ -106,7 +106,7 @@ try {
 call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 set "CL=$clPathMap"
-"$vsCmake" -S "$jBld\deps\zlib-ng" -B "$zlibObj" -G Ninja -DCMAKE_MAKE_PROGRAM="$vsNinja" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$zlibPrefix" -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL -DCMAKE_C_FLAGS_RELEASE="/MD /O2 /Ob2 /GL /Gy /Gw /Oi /DNDEBUG" -DCMAKE_STATIC_LINKER_FLAGS="/Brepro" -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DZLIB_COMPAT=ON -DWITH_RUNTIME_CPU_DETECTION=ON -DWITH_CRC32_CHORBA=OFF -DINSTALL_UTILS=OFF
+"$vsCmake" -S "$jBld\deps\zlib-ng" -B "$zlibObj" -G Ninja -DCMAKE_MAKE_PROGRAM="$vsNinja" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$zlibPrefix" -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL -DCMAKE_C_FLAGS_RELEASE="/MD /O1 /GL /Gy /Gw /Oi /DNDEBUG" -DCMAKE_STATIC_LINKER_FLAGS="/Brepro" -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DZLIB_COMPAT=ON -DWITH_RUNTIME_CPU_DETECTION=ON -DWITH_GZFILEOP=OFF -DWITH_CRC32_CHORBA=OFF -DWITH_AVX512=OFF -DWITH_AVX512VNNI=OFF -DWITH_VPCLMULQDQ=OFF -DINSTALL_UTILS=OFF
 if errorlevel 1 exit /b 1
 "$vsCmake" --build "$zlibObj" -j $Jobs
 if errorlevel 1 exit /b 1
@@ -158,7 +158,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 set "PATH=$ninjaDir;%PATH%"
 set "CL=$clPathMap"
-meson setup "$dav1dObj" "$jBld\deps\dav1d" --prefix="$dav1dPrefixW" --buildtype=release -Ddefault_library=static -Db_vscrt=md -Db_lto=true -Dc_args="-Ob2 -Gy -Gw -Oi" -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false
+meson setup "$dav1dObj" "$jBld\deps\dav1d" --prefix="$dav1dPrefixW" --buildtype=release -Ddefault_library=static -Db_vscrt=md -Db_lto=true -Dc_args="-Ob2 -Gy -Gw -Oi" -Dlogging=false -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false
 if errorlevel 1 exit /b 1
 meson compile -C "$dav1dObj" -j $Jobs
 if errorlevel 1 exit /b 1
@@ -199,8 +199,13 @@ if errorlevel 1 exit /b 1
         } else {
             $pgds = @(Get-ChildItem -LiteralPath $PgoDir -Filter "*.pgd" -ErrorAction SilentlyContinue)
             if ($pgds.Count -eq 0) { throw "PgoUse requires existing .pgd files in $PgoDir" }
-            $aggOpt = if ($NoPgoAggressive) { "" } else { ",AGGRESSIVE" }
-            $makeLdsoArg = "'LDSOFLAGS=-USEPROFILE:PGD=$wPgoDir/" + '$$(@F:.dll=.pgd)' + "$aggOpt'"
+            if ($NoPgoAggressive) {
+                $makeLdsoArg = "'LDSOFLAGS=-USEPROFILE:PGD=$wPgoDir/" + '$$(@F:.dll=.pgd)' + "'"
+            } else {
+                # Selective per-DLL PGO (#848): ,AGGRESSIVE on avcodec & swscale (hot decode/scale engines);
+                # size-biased /USEPROFILE on avformat, avutil, avfilter, swresample.
+                $makeLdsoArg = "'COMMA=,' 'LDSOFLAGS=-USEPROFILE:PGD=$wPgoDir/" + '$$(@F:.dll=.pgd)$$(if $$(or $$(findstring avcodec,$$(@F)),$$(findstring swscale,$$(@F))),$$(COMMA)AGGRESSIVE,)' + "'"
+            }
         }
     }
 
@@ -216,6 +221,10 @@ if errorlevel 1 exit /b 1
         "--disable-doc",
         "--disable-avdevice",
         "--disable-network",
+        "--disable-unstable",
+        "--disable-faan",
+        "--disable-pixelutils",
+        "--disable-resource-compression",
         "--disable-everything",
         "--enable-ffmpeg",
         "--enable-ffprobe",
@@ -235,9 +244,9 @@ if errorlevel 1 exit /b 1
         "--enable-protocol=file,pipe",
         "--enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text",
         "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,h264_d3d12va,h264_dxva2,hevc_d3d11va,hevc_d3d11va2,hevc_d3d12va,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,vp9_d3d12va,vp9_dxva2,av1_d3d11va,av1_d3d11va2,av1_d3d12va,av1_dxva2,mpeg2_d3d11va,mpeg2_d3d11va2,mpeg2_d3d12va,mpeg2_dxva2,vc1_d3d11va,vc1_d3d11va2,vc1_d3d12va,vc1_dxva2,wmv3_d3d11va,wmv3_d3d11va2,wmv3_d3d12va,wmv3_dxva2",
-        "--enable-encoder=h264_mf,hevc_mf,aac_mf,gif,png,rawvideo,ffv1,pcm_s16le,prores_ks,movtext",
+        "--enable-encoder=h264_mf,hevc_mf,aac_mf,gif,rawvideo,pcm_s16le,movtext",
         "--enable-demuxer=mov,matroska,avi,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat",
-        "--enable-muxer=mp4,mov,matroska,webm,gif,image2,rawvideo,wav,null",
+        "--enable-muxer=mp4,mov,matroska,webm,gif,rawvideo,wav,null",
         "--enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,vc1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,dca,mjpeg,png,webp,bmp,gif,jpeg2000",
         "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,av1_frame_split,av1_frame_merge,extract_extradata",
         "--enable-filter=scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample",
@@ -283,8 +292,8 @@ fi
 
 sed -i 's|/c/|C:/|g' Makefile ffbuild/config.mak
 $relinkSh
-make -j$Jobs CCDEP= CXXDEP= ASDEP= HOSTCCDEP= $makeLdsoArg
-make -j$Jobs install-libs install-progs CCDEP= CXXDEP= ASDEP= HOSTCCDEP= $makeLdsoArg
+make -j$Jobs CCDEP= CXXDEP= ASDEP= HOSTCCDEP= 'CFLAGS-ffmpeg=-O1 -Ob1' 'CFLAGS-ffprobe=-O1 -Ob1' $makeLdsoArg
+make -j$Jobs install-libs install-progs CCDEP= CXXDEP= ASDEP= HOSTCCDEP= 'CFLAGS-ffmpeg=-O1 -Ob1' 'CFLAGS-ffprobe=-O1 -Ob1' $makeLdsoArg
 make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
 "@
     [IO.File]::WriteAllText($shPath, ($shText -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))

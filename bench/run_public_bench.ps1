@@ -145,23 +145,28 @@ if (!(Test-Path $mkv4k)) {
 }
 $derived += @{ File="real_4k_av1_hdr10.mkv"; Hw="sw"; Seq=60; Runs=$Runs; Label="4K60 AV1 10b HDR10 MKV (remux)" }
 
-$p4k422 = Join-Path $CorpusDir "real_4k_prores_422hq.mov"
-if (!(Test-Path $p4k422)) {
-    Write-Host "  Deriving real-source 4K ProRes 422 HQ from jf_4k_hevc_hdr10_40m.mp4 (-ss 10)..."
-    & $dkExe -y -v error -ss 10 -i (Join-Path $CorpusDir "jf_4k_hevc_hdr10_40m.mp4") -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an $p4k422
-}
-$derived += @{ File="real_4k_prores_422hq.mov"; Hw="sw"; Seq=48; Runs=$Runs; Label="4K ProRes 422 HQ 10b (real src)" }
+$proresEncExe = if ($btbnExe -and (Test-Path $btbnExe)) { $btbnExe } else { $dkExe }
+$hasProresEnc = ((& $proresEncExe -v error -encoders 2>$null) | Select-String 'prores_ks') -ne $null
 
-if ($Include8K) {
+$p4k422 = Join-Path $CorpusDir "real_4k_prores_422hq.mov"
+if (!(Test-Path $p4k422) -and $hasProresEnc) {
+    Write-Host "  Deriving real-source 4K ProRes 422 HQ from jf_4k_hevc_hdr10_40m.mp4 (-ss 10)..."
+    & $proresEncExe -y -v error -ss 10 -i (Join-Path $CorpusDir "jf_4k_hevc_hdr10_40m.mp4") -frames:v 48 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an $p4k422
+}
+if (Test-Path $p4k422) {
+    $derived += @{ File="real_4k_prores_422hq.mov"; Hw="sw"; Seq=48; Runs=$Runs; Label="4K ProRes 422 HQ 10b (real src)" }
+}
+
+if ($Include8K -and $hasProresEnc) {
     $p8k422 = Join-Path $CorpusDir "real_8k_prores_422hq.mov"
     if (!(Test-Path $p8k422)) {
         Write-Host "  Deriving real-source 8K ProRes 422 HQ from native 8K jf_8k_hevc_hdr10_150m.mp4..."
-        & $dkExe -y -v error -ss 10 -i (Join-Path $CorpusDir "jf_8k_hevc_hdr10_150m.mp4") -frames:v 24 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an $p8k422
+        & $proresEncExe -y -v error -ss 10 -i (Join-Path $CorpusDir "jf_8k_hevc_hdr10_150m.mp4") -frames:v 24 -c:v prores_ks -profile:v 3 -qscale:v 2 -pix_fmt yuv422p10le -an $p8k422
     }
     $p8k4444 = Join-Path $CorpusDir "real_8k_prores_4444.mov"
     if (!(Test-Path $p8k4444)) {
         Write-Host "  Deriving real-source 8K ProRes 4444 12-bit from native 8K jf_8k_hevc_hdr10_150m.mp4..."
-        & $dkExe -y -v error -ss 10 -i (Join-Path $CorpusDir "jf_8k_hevc_hdr10_150m.mp4") -frames:v 24 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an $p8k4444
+        & $proresEncExe -y -v error -ss 10 -i (Join-Path $CorpusDir "jf_8k_hevc_hdr10_150m.mp4") -frames:v 24 -c:v prores_ks -profile:v 4 -qscale:v 2 -pix_fmt yuv444p12le -an $p8k4444
     }
     $derived += @(
         @{ File="real_8k_prores_422hq.mov"; Hw="sw"; Seq=24; Runs=$Runs; Label="8K ProRes 422 HQ 10b (real src)" },
