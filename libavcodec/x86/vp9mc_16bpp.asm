@@ -27,6 +27,7 @@ SECTION_RODATA 32
 cextern pd_64
 cextern pw_1023
 cextern pw_4095
+pb_interleave_eo16: times 2 db 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
 
 SECTION .text
 
@@ -116,6 +117,46 @@ filter_h4_fn avg
 cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _10, 6, 6, %2, dst, dstride, src, sstride, h, filtery
     mova        m5, [pw_1023]
 .body:
+%if ARCH_X86_64 && cpuflag(avx2)
+    mova       m11, [pb_interleave_eo16]
+    mova        m6, [pd_64]
+    mova        m7, [filteryq+ 0]
+    mova        m8, [filteryq+32]
+    mova        m9, [filteryq+64]
+    mova       m10, [filteryq+96]
+align 16
+.loop:
+    pmaddwd     m0, m7, [srcq-6]
+    pmaddwd     m1, m7, [srcq-4]
+    pmaddwd     m2, m8, [srcq-2]
+    pmaddwd     m3, m8, [srcq+0]
+    paddd       m0, m2
+    paddd       m1, m3
+    pmaddwd     m4, m9, [srcq+2]
+    pmaddwd     m2, m9, [srcq+4]
+    paddd       m0, m4
+    paddd       m1, m2
+    pmaddwd     m3, m10, [srcq+6]
+    pmaddwd     m4, m10, [srcq+8]
+    add       srcq, sstrideq
+    paddd       m0, m3
+    paddd       m1, m4
+    paddd       m0, m6
+    paddd       m1, m6
+    psrad       m0, 7
+    psrad       m1, 7
+    packusdw    m0, m1
+    pshufb      m0, m11
+    pminsw      m0, m5
+%ifidn %1, avg
+    pavgw       m0, [dstq]
+%endif
+    mova    [dstq], m0
+    add       dstq, dstrideq
+    dec         hd
+    jg .loop
+    RET
+%else
 %if notcpuflag(sse4) && ARCH_X86_64
     pxor       m11, m11
 %endif
@@ -191,6 +232,7 @@ cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _10, 6, 6, %2, dst, dstride, src, sstride, 
     dec         hd
     jg .loop
     RET
+%endif
 
 cglobal vp9_%1_8tap_1d_h_ %+ %%px %+ _12, 6, 6, %2, dst, dstride, src, sstride, h, filtery
     mova        m5, [pw_4095]
@@ -307,6 +349,102 @@ filter_v4_fn avg
 
 %macro filter_v_fn 1-2 13
 %assign %%px mmsize/2
+%if ARCH_X86_64 && cpuflag(avx2)
+cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _10, 6, 10, 16, dst, dstride, src, sstride, h, filtery, sstride3, dst0, h0, pmax
+    lea      pmaxq, [pw_1023]
+.body:
+    mova       m13, [pd_64]
+    mova        m8, [filteryq+  0]
+    mova        m9, [filteryq+ 32]
+    mova       m10, [filteryq+ 64]
+    mova       m11, [filteryq+ 96]
+    lea  sstride3q, [sstrideq*3]
+    sub       srcq, sstride3q
+    lea   filteryq, [srcq+16]
+    lea      dst0q, [dstq+16]
+    mov        h0d, hd
+.strip:
+    movu       xm0, [srcq]
+    movu       xm1, [srcq+sstrideq]
+    movu       xm2, [srcq+sstrideq*2]
+    movu       xm3, [srcq+sstride3q]
+    lea       srcq, [srcq+sstrideq*4]
+    movu       xm4, [srcq]
+    movu       xm5, [srcq+sstrideq]
+    movu      xm12, [srcq+sstrideq*2]
+    add       srcq, sstride3q
+    vinserti128 m6, m0, xm1, 1
+    vinserti128 m7, m1, xm2, 1
+    punpcklwd   m0, m6, m7
+    punpckhwd   m1, m6, m7
+    vinserti128 m6, m2, xm3, 1
+    vinserti128 m7, m3, xm4, 1
+    punpcklwd   m2, m6, m7
+    punpckhwd   m3, m6, m7
+    vinserti128 m6, m4, xm5, 1
+    vinserti128 m7, m5, xm12, 1
+    punpcklwd   m4, m6, m7
+    punpckhwd   m5, m6, m7
+align 16
+.loop:
+    movu       xm6, [srcq]
+    movu       xm7, [srcq+sstrideq]
+    lea       srcq, [srcq+sstrideq*2]
+    vinserti128 m14, m12, xm6, 1
+    mova       xm12, xm7
+    vinserti128  m6,  m6, xm7, 1
+    punpckhwd    m7, m14, m6
+    punpcklwd    m6, m14, m6
+    pmaddwd      m0, m8
+    pmaddwd      m1, m8
+    pmaddwd     m14, m4, m10
+    pmaddwd     m15, m5, m10
+    paddd        m0, m14
+    paddd        m1, m15
+    pmaddwd     m14, m2, m9
+    pmaddwd     m15, m6, m11
+    paddd       m14, m15
+    paddd        m0, m14
+    pmaddwd     m14, m3, m9
+    pmaddwd     m15, m7, m11
+    paddd       m14, m15
+    paddd        m1, m14
+    paddd        m0, m13
+    paddd        m1, m13
+    psrad        m0, 7
+    psrad        m1, 7
+    packusdw     m0, m1
+    pminsw       m0, [pmaxq]
+%ifidn %1, avg
+    mova       xm14, [dstq]
+    vinserti128 m14, m14, [dstq+dstrideq], 1
+    pavgw        m0, m14
+%endif
+    mova        [dstq], xm0
+    vextracti128 [dstq+dstrideq], m0, 1
+    mova         m0, m2
+    mova         m1, m3
+    mova         m2, m4
+    mova         m3, m5
+    mova         m4, m6
+    mova         m5, m7
+    lea        dstq, [dstq+dstrideq*2]
+    sub          hd, 2
+    jg .loop
+    test      dst0q, dst0q
+    jz .done
+    mov        srcq, filteryq
+    mov        dstq, dst0q
+    mov          hd, h0d
+    xor       dst0d, dst0d
+    jmp .strip
+.done:
+    RET
+
+cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _12, 6, 10, 16, dst, dstride, src, sstride, h, filtery, sstride3, dst0, h0, pmax
+    lea      pmaxq, [pw_4095]
+    jmp mangle(private_prefix %+ _ %+ vp9_%1_8tap_1d_v_ %+ %%px %+ _10 %+ SUFFIX).body
+%else
 %if ARCH_X86_64
 cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _10, 6, 8, %2, dst, dstride, src, sstride, h, filtery, src4, sstride3
 %else
@@ -418,6 +556,7 @@ cglobal vp9_%1_8tap_1d_v_ %+ %%px %+ _12, 4, 7, %2, dst, dstride, src, sstride, 
 %endif
     mova        m5, [pw_4095]
     jmp mangle(private_prefix %+ _ %+ vp9_%1_8tap_1d_v_ %+ %%px %+ _10 %+ SUFFIX).body
+%endif
 %endmacro
 
 INIT_XMM sse2
