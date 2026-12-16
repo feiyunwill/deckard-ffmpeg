@@ -37,6 +37,7 @@ cextern pw_4096
 %define max_pixels_10 pw_1023
 pw_bi_8:                times 16 dw  (1 <<  8)
 max_pixels_12:          times 16 dw ((1 << 12)-1)
+pb_interleave_eo16:     times 2 db 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
 cextern pd_1
 cextern pb_0
 
@@ -689,7 +690,6 @@ SECTION .text
     UNI_COMPUTE       %1, %2, %3, %4, %7
 %if %0 == 8 && cpuflag(avx2) && (%2 == 8)
     vpermq            %3, %3, 216
-    vpermq            %4, %4, 216
 %endif
 %endmacro
 
@@ -720,17 +720,126 @@ cglobal hevc_put_bi_pel_pixels%1_%2, 6, 6, 6, dst, dststride, src, srcstride, sr
     pxor              m2, m2
     movdqa            m5, [pw_bi_%2]
 .loop:
+%if cpuflag(avx2) && %2 == 8 && %1 == 32
+    pmovzxbw          m0, [srcq]
+    pmovzxbw          m1, [srcq + 16]
+    psllw             m0, 6
+    psllw             m1, 6
+    paddsw            m0, [src2q]
+    paddsw            m1, [src2q + 32]
+    pmulhrsw          m0, m5
+    pmulhrsw          m1, m5
+    packuswb          m0, m1
+    vpermq            m0, m0, 216
+    movu          [dstq], m0
+%else
     SIMPLE_LOAD       %1, %2, srcq, m0
     SIMPLE_BILOAD     %1, src2q, m3, m4
     MC_PIXEL_COMPUTE  %1, %2, 1
     BI_COMPUTE        %1, %2, m0, m1, m3, m4, m5, 1
     PEL_%2STORE%1   dstq, m0, m1
+%endif
     add             dstq, dststrideq             ; dst += dststride
     add             srcq, srcstrideq             ; src += srcstride
     add            src2q, 2*MAX_PB_SIZE          ; src += srcstride
     dec          heightd                         ; cmp height
     jnz               .loop                      ; height loop
     RET
+%endmacro
+
+; Even/odd zero-SBUTTERFLY horizontal helpers for AVX2 bi-prediction
+%macro EPEL_H_EO_AVX2 3 ; bitdepth, f01, f23
+%if %1 == 8
+    movu              m0, [srcq - 1]
+    movu              m1, [srcq + 0]
+    movu              m2, [srcq + 1]
+    movu              m3, [srcq + 2]
+    pmaddubsw         m0, %2
+    pmaddubsw         m1, %2
+    pmaddubsw         m2, %3
+    pmaddubsw         m3, %3
+    paddw             m0, m2
+    paddw             m1, m3
+%else
+    pmaddwd           m0, %2, [srcq - 2]
+    pmaddwd           m1, %2, [srcq + 0]
+    pmaddwd           m2, %3, [srcq + 2]
+    pmaddwd           m3, %3, [srcq + 4]
+    paddd             m0, m2
+    paddd             m1, m3
+    psrad             m0, %1 - 8
+    psrad             m1, %1 - 8
+    packssdw          m0, m1
+%endif
+%endmacro
+
+%macro QPEL_H_EO_AVX2 1 ; bitdepth (filters in m12..m15)
+%if %1 == 8
+    movu              m0, [srcq - 3]
+    movu              m1, [srcq - 2]
+    movu              m2, [srcq - 1]
+    movu              m3, [srcq + 0]
+    pmaddubsw         m0, m12
+    pmaddubsw         m1, m12
+    pmaddubsw         m2, m13
+    pmaddubsw         m3, m13
+    paddw             m0, m2
+    paddw             m1, m3
+    movu              m4, [srcq + 1]
+    movu              m5, [srcq + 2]
+    movu              m6, [srcq + 3]
+    movu              m7, [srcq + 4]
+    pmaddubsw         m4, m14
+    pmaddubsw         m5, m14
+    pmaddubsw         m6, m15
+    pmaddubsw         m7, m15
+    paddw             m4, m6
+    paddw             m5, m7
+    paddw             m0, m4
+    paddw             m1, m5
+%else
+    pmaddwd           m0, m12, [srcq - 6]
+    pmaddwd           m1, m12, [srcq - 4]
+    pmaddwd           m2, m13, [srcq - 2]
+    pmaddwd           m3, m13, [srcq + 0]
+    paddd             m0, m2
+    paddd             m1, m3
+    pmaddwd           m4, m14, [srcq + 2]
+    pmaddwd           m5, m14, [srcq + 4]
+    pmaddwd           m6, m15, [srcq + 6]
+    pmaddwd           m7, m15, [srcq + 8]
+    paddd             m4, m6
+    paddd             m5, m7
+    paddd             m0, m4
+    paddd             m1, m5
+    psrad             m0, %1 - 8
+    psrad             m1, %1 - 8
+    packssdw          m0, m1
+%endif
+%endmacro
+
+%macro QPEL_HV_H_EO_AVX2 2 ; bitdepth (>8), filter_ptr_reg (clobbers m0..m7)
+    mova              m4, [%2 + 0*32]
+    mova              m5, [%2 + 1*32]
+    mova              m6, [%2 + 2*32]
+    mova              m7, [%2 + 3*32]
+    pmaddwd           m0, m4, [srcq - 6]
+    pmaddwd           m1, m4, [srcq - 4]
+    pmaddwd           m2, m5, [srcq - 2]
+    pmaddwd           m3, m5, [srcq + 0]
+    paddd             m0, m2
+    paddd             m1, m3
+    pmaddwd           m2, m6, [srcq + 2]
+    pmaddwd           m3, m6, [srcq + 4]
+    paddd             m0, m2
+    paddd             m1, m3
+    pmaddwd           m2, m7, [srcq + 6]
+    pmaddwd           m3, m7, [srcq + 8]
+    paddd             m0, m2
+    paddd             m1, m3
+    psrad             m0, %1 - 8
+    psrad             m1, %1 - 8
+    packssdw          m0, m1
 %endmacro
 
 
@@ -752,11 +861,37 @@ cglobal hevc_put_bi_epel_h%1_%2, 7, 8, XMM_REGS, dst, dststride, src, srcstride,
 %assign %%stride ((%2 + 7)/8)
     movdqa            m6, [pw_bi_%2]
     EPEL_FILTER       %2, mx, m4, m5, rfilter
+%if cpuflag(avx2) && %2 > 8
+    mova              m7, [pb_interleave_eo16]
+    pxor              m8, m8
+    mova              m9, [max_pixels_%2]
+%endif
 .loop:
+%if cpuflag(avx2)
+    EPEL_H_EO_AVX2    %2, m4, m5
+%if %2 == 8
+    SBUTTERFLY        wd, 0, 1, 2
+    mova             xm2, [src2q +  0]
+    vinserti128       m2, m2, [src2q + 32], 1
+    mova             xm3, [src2q + 16]
+    vinserti128       m3, m3, [src2q + 48], 1
+    paddsw            m0, m2
+    paddsw            m1, m3
+    pmulhrsw          m0, m6
+    pmulhrsw          m1, m6
+    packuswb          m0, m1
+%else
+    pshufb            m0, m7
+    paddsw            m0, [src2q]
+    pmulhrsw          m0, m6
+    CLIPW             m0, m8, m9
+%endif
+%else
     EPEL_LOAD         %2, srcq-%%stride, %%stride, %1
     EPEL_COMPUTE      %2, %1, m4, m5, 1
     SIMPLE_BILOAD     %1, src2q, m2, m3
     BI_COMPUTE        %1, %2, m0, m1, m2, m3, m6, 1
+%endif
     PEL_%2STORE%1   dstq, m0, m1
     add             dstq, dststrideq             ; dst += dststride
     add             srcq, srcstrideq             ; src += srcstride
@@ -777,11 +912,34 @@ cglobal hevc_put_bi_epel_v%1_%2, 6, 8, XMM_REGS, dst, dststride, src, srcstride,
     sub             srcq, srcstrideq
     EPEL_FILTER       %2, my, m4, m5, r3src
     lea           r3srcq, [srcstrideq*3]
+%if cpuflag(avx2) && %2 > 8
+    pxor              m8, m8
+    mova              m9, [max_pixels_%2]
+%endif
 .loop:
     EPEL_LOAD         %2, srcq, srcstride, %1
+%if cpuflag(avx2)
+    EPEL_COMPUTE      %2, %1, m4, m5
+%if %2 == 8
+    mova             xm2, [src2q +  0]
+    vinserti128       m2, m2, [src2q + 32], 1
+    mova             xm3, [src2q + 16]
+    vinserti128       m3, m3, [src2q + 48], 1
+    paddsw            m0, m2
+    paddsw            m1, m3
+    pmulhrsw          m0, m6
+    pmulhrsw          m1, m6
+    packuswb          m0, m1
+%else
+    paddsw            m0, [src2q]
+    pmulhrsw          m0, m6
+    CLIPW             m0, m8, m9
+%endif
+%else
     EPEL_COMPUTE      %2, %1, m4, m5, 1
     SIMPLE_BILOAD     %1, src2q, m2, m3
     BI_COMPUTE        %1, %2, m0, m1, m2, m3, m6, 1
+%endif
     PEL_%2STORE%1   dstq, m0, m1
     add             dstq, dststrideq             ; dst += dststride
     add             srcq, srcstrideq             ; src += srcstride
@@ -804,6 +962,71 @@ cglobal hevc_put_bi_epel_hv%1_%2, 8, 9, 16, dst, dststride, src, srcstride, src2
 %assign %%stride ((%2 + 7)/8)
     sub             srcq, srcstrideq
     EPEL_HV_FILTER    %2
+%if cpuflag(avx2)
+    EPEL_H_EO_AVX2    %2, m14, m15
+%if %2 == 8
+    mova              m8, m1
+%endif
+    mova              m4, m0
+    add             srcq, srcstrideq
+    EPEL_H_EO_AVX2    %2, m14, m15
+%if %2 == 8
+    mova              m9, m1
+%endif
+    mova              m5, m0
+    add             srcq, srcstrideq
+    EPEL_H_EO_AVX2    %2, m14, m15
+%if %2 == 8
+    mova             m10, m1
+%endif
+    mova              m6, m0
+    add             srcq, srcstrideq
+.loop:
+    EPEL_H_EO_AVX2    %2, m14, m15
+%if %2 == 8
+    mova             m11, m1
+%endif
+    mova              m7, m0
+    punpcklwd         m0, m4, m5
+    punpcklwd         m2, m6, m7
+    punpckhwd         m1, m4, m5
+    punpckhwd         m3, m6, m7
+    EPEL_COMPUTE      14, %1, m12, m13
+%if %2 == 8
+    punpcklwd         m4, m8, m9
+    punpcklwd         m2, m10, m11
+    punpckhwd         m8, m8, m9
+    punpckhwd         m3, m10, m11
+    EPEL_COMPUTE      14, %1, m12, m13, m4, m2, m8, m3
+    punpcklwd         m2, m0, m4
+    punpckhwd         m4, m0, m4
+    mova             xm0, [src2q +  0]
+    vinserti128       m0, m0, [src2q + 32], 1
+    mova             xm1, [src2q + 16]
+    vinserti128       m1, m1, [src2q + 48], 1
+    BI_COMPUTE        %1, %2, m2, m4, m0, m1, [pw_bi_%2]
+    mova              m0, m2
+%else
+    pshufb            m0, [pb_interleave_eo16]
+    SIMPLE_BILOAD     %1, src2q, m8, m9
+    BI_COMPUTE        %1, %2, m0, m1, m8, m9, [pw_bi_%2]
+%endif
+    PEL_%2STORE%1   dstq, m0, m4
+    mova              m4, m5
+    mova              m5, m6
+    mova              m6, m7
+%if %2 == 8
+    mova              m8, m9
+    mova              m9, m10
+    mova             m10, m11
+%endif
+    add             dstq, dststrideq
+    add             srcq, srcstrideq
+    add            src2q, 2*MAX_PB_SIZE
+    dec          heightd
+    jnz               .loop
+    RET
+%else
     EPEL_LOAD         %2, srcq-%%stride, %%stride, %1
     EPEL_COMPUTE      %2, %1, m14, m15
 %if (%1 > 8 && (%2 == 8))
@@ -846,13 +1069,7 @@ cglobal hevc_put_bi_epel_hv%1_%2, 8, 9, 16, dst, dststride, src, srcstride, src2
     punpckhwd         m3, m10, m11
     EPEL_COMPUTE      14, %1, m12, m13, m4, m2, m8, m3
     SIMPLE_BILOAD     %1, src2q, m8, m3
-%if cpuflag(avx2)
-    vinserti128       m1, m8, xm3, 1
-    vperm2i128        m2, m8, m3, q0301
-    BI_COMPUTE        %1, %2, m0, m4, m1, m2, [pw_bi_%2]
-%else
     BI_COMPUTE        %1, %2, m0, m4, m8, m3, [pw_bi_%2]
-%endif
 %else
     SIMPLE_BILOAD     %1, src2q, m8, m9
     BI_COMPUTE        %1, %2, m0, m1, m8, m9, [pw_bi_%2]
@@ -872,6 +1089,7 @@ cglobal hevc_put_bi_epel_hv%1_%2, 8, 9, 16, dst, dststride, src, srcstride, src2
     dec          heightd                         ; cmp height
     jnz               .loop                      ; height loop
     RET
+%endif
 %endmacro
 
 ; ******************************
@@ -885,7 +1103,32 @@ cglobal hevc_put_bi_epel_hv%1_%2, 8, 9, 16, dst, dststride, src, srcstride, src2
 cglobal hevc_put_bi_qpel_h%1_%2, 7, 8, 16 , dst, dststride, src, srcstride, src2, height, mx, rfilter
     movdqa            m9, [pw_bi_%2]
     QPEL_FILTER       %2, mx
+%if cpuflag(avx2) && %2 > 8
+    mova             m10, [pb_interleave_eo16]
+    pxor              m8, m8
+    mova             m11, [max_pixels_%2]
+%endif
 .loop:
+%if cpuflag(avx2)
+    QPEL_H_EO_AVX2    %2
+%if %2 == 8
+    SBUTTERFLY        wd, 0, 1, 2
+    mova            xm10, [src2q +  0]
+    vinserti128      m10, m10, [src2q + 32], 1
+    mova            xm11, [src2q + 16]
+    vinserti128      m11, m11, [src2q + 48], 1
+    paddsw            m0, m10
+    paddsw            m1, m11
+    pmulhrsw          m0, m9
+    pmulhrsw          m1, m9
+    packuswb          m0, m1
+%else
+    pshufb            m0, m10
+    paddsw            m0, [src2q]
+    pmulhrsw          m0, m9
+    CLIPW             m0, m8, m11
+%endif
+%else
     QPEL_H_LOAD       %2, srcq, %1, 10
     QPEL_COMPUTE      %1, %2, 1
 %if %2 > 8
@@ -893,6 +1136,7 @@ cglobal hevc_put_bi_qpel_h%1_%2, 7, 8, 16 , dst, dststride, src, srcstride, src2
 %endif
     SIMPLE_BILOAD     %1, src2q, m10, m11
     BI_COMPUTE        %1, %2, m0, m1, m10, m11, m9, 1
+%endif
     PEL_%2STORE%1   dstq, m0, m1
     add             dstq, dststrideq             ; dst += dststride
     add             srcq, srcstrideq             ; src += srcstride
@@ -914,14 +1158,38 @@ cglobal hevc_put_bi_qpel_v%1_%2, 6, 10, 16, dst, dststride, src, srcstride, src2
     movdqa            m9, [pw_bi_%2]
     lea           r3srcq, [srcstrideq*3]
     QPEL_FILTER       %2, my
+%if cpuflag(avx2) && %2 > 8
+    pxor             m10, m10
+    mova             m11, [max_pixels_%2]
+%endif
 .loop:
     QPEL_V_LOAD       %2, srcq, srcstride, %1, r9
+%if cpuflag(avx2)
+    QPEL_COMPUTE      %1, %2
+%if %2 == 8
+    mova            xm10, [src2q +  0]
+    vinserti128      m10, m10, [src2q + 32], 1
+    mova            xm11, [src2q + 16]
+    vinserti128      m11, m11, [src2q + 48], 1
+    paddsw            m0, m10
+    paddsw            m1, m11
+    pmulhrsw          m0, m9
+    pmulhrsw          m1, m9
+    packuswb          m0, m1
+%else
+    packssdw          m0, m1
+    paddsw            m0, [src2q]
+    pmulhrsw          m0, m9
+    CLIPW             m0, m10, m11
+%endif
+%else
     QPEL_COMPUTE      %1, %2, 1
 %if %2 > 8
     packssdw          m0, m1
 %endif
     SIMPLE_BILOAD     %1, src2q, m10, m11
     BI_COMPUTE        %1, %2, m0, m1, m10, m11, m9, 1
+%endif
     PEL_%2STORE%1   dstq, m0, m1
     add             dstq, dststrideq             ; dst += dststride
     add             srcq, srcstrideq             ; src += srcstride
@@ -941,10 +1209,85 @@ cglobal hevc_put_bi_qpel_v%1_%2, 6, 10, 16, dst, dststride, src, srcstride, src2
 
 cglobal hevc_put_bi_qpel_hv%1_%2, 8, 10, 16, dst, dststride, src, srcstride, src2, height, mx, my, r3src, rfilter
 %if cpuflag(avx2)
-%assign %%shift  4
+    sub              mxq, 1
+    sub              myq, 1
+    shl              mxq, 7                      ; * 128 (4*32)
+    shl              myq, 7
+    lea         rfilterq, [hevc_qpel_filters_avx2_%2]
+    add              mxq, rfilterq
+    add              myq, rfilterq
+    lea           r3srcq, [srcstrideq*3]
+    sub             srcq, r3srcq
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova              m8, m0
+    add             srcq, srcstrideq
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova              m9, m0
+    add             srcq, srcstrideq
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova             m10, m0
+    add             srcq, srcstrideq
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova             m11, m0
+    add             srcq, srcstrideq
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova             m12, m0
+    add             srcq, srcstrideq
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova             m13, m0
+    add             srcq, srcstrideq
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova             m14, m0
+    add             srcq, srcstrideq
+.loop:
+    QPEL_HV_H_EO_AVX2 %2, mxq
+    mova             m15, m0
+    punpcklwd         m0, m8, m9
+    punpcklwd         m2, m10, m11
+    punpcklwd         m4, m12, m13
+    punpcklwd         m6, m14, m15
+    punpckhwd         m1, m8, m9
+    punpckhwd         m3, m10, m11
+    punpckhwd         m5, m12, m13
+    punpckhwd         m7, m14, m15
+    pmaddwd           m0, [myq + 0*32]
+    pmaddwd           m2, [myq + 1*32]
+    pmaddwd           m4, [myq + 2*32]
+    pmaddwd           m6, [myq + 3*32]
+    paddd             m0, m2
+    paddd             m4, m6
+    paddd             m0, m4
+    psrad             m0, 6
+    pmaddwd           m1, [myq + 0*32]
+    pmaddwd           m3, [myq + 1*32]
+    pmaddwd           m5, [myq + 2*32]
+    pmaddwd           m7, [myq + 3*32]
+    paddd             m1, m3
+    paddd             m5, m7
+    paddd             m1, m5
+    psrad             m1, 6
+    packssdw          m0, m1
+    pshufb            m0, [pb_interleave_eo16]
+    paddsw            m0, [src2q]
+    pmulhrsw          m0, [pw_bi_%2]
+    CLIPW             m0, [pb_0], [max_pixels_%2]
+    PEL_%2STORE%1   dstq, m0, m1
+
+    mova              m8, m9
+    mova              m9, m10
+    mova             m10, m11
+    mova             m11, m12
+    mova             m12, m13
+    mova             m13, m14
+    mova             m14, m15
+    add             dstq, dststrideq
+    add             srcq, srcstrideq
+    add            src2q, 2*MAX_PB_SIZE
+    dec          heightd
+    jnz               .loop
+    RET
 %else
 %assign %%shift  3
-%endif
     sub              mxq, 1
     sub              myq, 1
     shl              mxq, %%shift                ; multiply by 32
@@ -1021,6 +1364,7 @@ cglobal hevc_put_bi_qpel_hv%1_%2, 8, 10, 16, dst, dststride, src, srcstride, src
     dec          heightd                         ; cmp height
     jnz               .loop                      ; height loop
     RET
+%endif
 %endmacro
 
 %macro WEIGHTING_FUNCS 2

@@ -36,6 +36,8 @@ cextern pw_8192
 %define max_pixels_8 pw_255
 %define max_pixels_10 pw_1023
 max_pixels_12:          times 16 dw ((1 << 12)-1)
+pb_interleave_eo8:      times 2 db 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15
+pb_interleave_eo16:     times 2 db 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
 cextern pb_0
 
 SECTION .text
@@ -410,18 +412,6 @@ SECTION .text
 %define %%reg3 m3
 %endif
 %if %1 == 8
-%if cpuflag(avx2) && (%0 == 5)
-%if %2 > 16
-    vperm2i128    m10, m0, m1, q0301
-%endif
-    vinserti128    m0, m0, xm1, 1
-    mova           m1, m10
-%if %2 > 16
-    vperm2i128    m10, m2, m3, q0301
-%endif
-    vinserti128    m2, m2, xm3, 1
-    mova           m3, m10
-%endif
     pmaddubsw      %%reg0, %3   ;x1*c1+x2*c2
     pmaddubsw      %%reg2, %4   ;x3*c3+x4*c4
     paddw          %%reg0, %%reg2
@@ -429,6 +419,11 @@ SECTION .text
     pmaddubsw      %%reg1, %3
     pmaddubsw      %%reg3, %4
     paddw          %%reg1, %%reg3
+%endif
+%if cpuflag(avx2) && (%0 == 5)
+    vperm2i128    m10, %%reg0, %%reg1, q0301
+    vinserti128 %%reg0, %%reg0, xm1, 1
+    mova        %%reg1, m10
 %endif
 %else
     pmaddwd        %%reg0, %3
@@ -481,26 +476,6 @@ SECTION .text
 
 %macro MC_8TAP_COMPUTE 2-3     ; width, bitdepth
 %if %2 == 8
-%if cpuflag(avx2) && (%0 == 3)
-
-    vperm2i128 m10, m0,  m1, q0301
-    vinserti128 m0, m0, xm1, 1
-    SWAP 1, 10
-
-    vperm2i128 m10, m2,  m3, q0301
-    vinserti128 m2, m2, xm3, 1
-    SWAP 3, 10
-
-
-    vperm2i128 m10, m4,  m5, q0301
-    vinserti128 m4, m4, xm5, 1
-    SWAP 5, 10
-
-    vperm2i128 m10, m6,  m7, q0301
-    vinserti128 m6, m6, xm7, 1
-    SWAP 7, 10
-%endif
-
     pmaddubsw         m0, m12   ;x1*c1+x2*c2
     pmaddubsw         m2, m13   ;x3*c3+x4*c4
     pmaddubsw         m4, m14   ;x5*c5+x6*c6
@@ -516,6 +491,11 @@ SECTION .text
     paddw             m1, m3
     paddw             m5, m7
     paddw             m1, m5
+%endif
+%if cpuflag(avx2) && (%0 == 3)
+    vperm2i128       m10, m0, m1, q0301
+    vinserti128       m0, m0, xm1, 1
+    mova              m1, m10
 %endif
 %else
     pmaddwd           m0, m12
@@ -587,6 +567,103 @@ cglobal %1_put_uni_pixels%2_%3, 5, 5, 2, dst, dststride, src, srcstride, height
     RET
 %endmacro
 
+; Even/odd zero-SBUTTERFLY horizontal 4-tap AVX2 helper
+%macro MC_4TAP_H_EO_AVX2 3 ; bitdepth, f01, f23 -> outputs m0 (even), m1 (odd) [8b] or m0 (packed eo words) [>8b]
+%if %1 == 8
+    movu              m0, [srcq - 1]
+    movu              m1, [srcq + 0]
+    movu              m2, [srcq + 1]
+    movu              m3, [srcq + 2]
+    pmaddubsw         m0, %2
+    pmaddubsw         m1, %2
+    pmaddubsw         m2, %3
+    pmaddubsw         m3, %3
+    paddw             m0, m2
+    paddw             m1, m3
+%else
+    pmaddwd           m0, %2, [srcq - 2]
+    pmaddwd           m1, %2, [srcq + 0]
+    pmaddwd           m2, %3, [srcq + 2]
+    pmaddwd           m3, %3, [srcq + 4]
+    paddd             m0, m2
+    paddd             m1, m3
+    psrad             m0, %1 - 8
+    psrad             m1, %1 - 8
+    packssdw          m0, m1
+%endif
+%endmacro
+
+; Even/odd zero-SBUTTERFLY horizontal 8-tap AVX2 helper (filters in m12..m15)
+%macro MC_8TAP_H_EO_AVX2 1 ; bitdepth -> outputs m0 (even), m1 (odd) [8b] or m0 (packed eo words) [>8b]
+%if %1 == 8
+    movu              m0, [srcq - 3]
+    movu              m1, [srcq - 2]
+    movu              m2, [srcq - 1]
+    movu              m3, [srcq + 0]
+    pmaddubsw         m0, m12
+    pmaddubsw         m1, m12
+    pmaddubsw         m2, m13
+    pmaddubsw         m3, m13
+    paddw             m0, m2
+    paddw             m1, m3
+    movu              m4, [srcq + 1]
+    movu              m5, [srcq + 2]
+    movu              m6, [srcq + 3]
+    movu              m7, [srcq + 4]
+    pmaddubsw         m4, m14
+    pmaddubsw         m5, m14
+    pmaddubsw         m6, m15
+    pmaddubsw         m7, m15
+    paddw             m4, m6
+    paddw             m5, m7
+    paddw             m0, m4
+    paddw             m1, m5
+%else
+    pmaddwd           m0, m12, [srcq - 6]
+    pmaddwd           m1, m12, [srcq - 4]
+    pmaddwd           m2, m13, [srcq - 2]
+    pmaddwd           m3, m13, [srcq + 0]
+    paddd             m0, m2
+    paddd             m1, m3
+    pmaddwd           m4, m14, [srcq + 2]
+    pmaddwd           m5, m14, [srcq + 4]
+    pmaddwd           m6, m15, [srcq + 6]
+    pmaddwd           m7, m15, [srcq + 8]
+    paddd             m4, m6
+    paddd             m5, m7
+    paddd             m0, m4
+    paddd             m1, m5
+    psrad             m0, %1 - 8
+    psrad             m1, %1 - 8
+    packssdw          m0, m1
+%endif
+%endmacro
+
+; Even/odd folded-load horizontal 8-tap AVX2 helper for HV (filters on stack at [hfq])
+%macro MC_8TAP_HV_H_EO_AVX2 1 ; bitdepth (>8) -> outputs m0 (packed eo words), clobbers m0..m7
+    mova              m4, [hfq + 0*32]
+    mova              m5, [hfq + 1*32]
+    mova              m6, [hfq + 2*32]
+    mova              m7, [hfq + 3*32]
+    pmaddwd           m0, m4, [srcq - 6]
+    pmaddwd           m1, m4, [srcq - 4]
+    pmaddwd           m2, m5, [srcq - 2]
+    pmaddwd           m3, m5, [srcq + 0]
+    paddd             m0, m2
+    paddd             m1, m3
+    pmaddwd           m2, m6, [srcq + 2]
+    pmaddwd           m3, m6, [srcq + 4]
+    paddd             m0, m2
+    paddd             m1, m3
+    pmaddwd           m2, m7, [srcq + 6]
+    pmaddwd           m3, m7, [srcq + 8]
+    paddd             m0, m2
+    paddd             m1, m3
+    psrad             m0, %1 - 8
+    psrad             m1, %1 - 8
+    packssdw          m0, m1
+%endmacro
+
 %macro PUT_4TAP 3
 %if cpuflag(avx2)
 %define XMM_REGS  11
@@ -601,10 +678,26 @@ cglobal %1_put_uni_pixels%2_%3, 5, 5, 2, dst, dststride, src, srcstride, height
 cglobal %1_put_4tap_h%2_%3, 6, 6, XMM_REGS, dst, dststride, src, srcstride, height, hf
 %assign %%stride ((%3 + 7)/8)
     MC_4TAP_FILTER       %3, hf, m4, m5
+%if cpuflag(avx2) && %3 > 8
+    mova                 m7, [pb_interleave_eo16]
+%endif
 .loop:
+%if cpuflag(avx2)
+    MC_4TAP_H_EO_AVX2    %3, m4, m5
+%if %3 == 8
+    SBUTTERFLY           wd, 0, 1, 2
+    vperm2i128           m2, m0, m1, q0301
+    vinserti128          m0, m0, xm1, 1
+    PEL_10STORE%2      dstq, m0, m2
+%else
+    pshufb               m0, m7
+    PEL_10STORE%2      dstq, m0, m1
+%endif
+%else
     MC_4TAP_LOAD         %3, srcq-%%stride, %%stride, %2
     MC_4TAP_COMPUTE      %3, %2, m4, m5, 1
     PEL_10STORE%2      dstq, m0, m1
+%endif
     LOOP_END            dst, src, srcstride
     RET
 
@@ -616,10 +709,33 @@ cglobal %1_put_uni_4tap_h%2_%3, 6, 7, XMM_REGS, dst, dststride, src, srcstride, 
 %assign %%stride ((%3 + 7)/8)
     movdqa            m6, [scale_%3]
     MC_4TAP_FILTER    %3, hf, m4, m5
+%if cpuflag(avx2)
+%if %3 == 8
+    mova              m7, [pb_interleave_eo8]
+%else
+    mova              m7, [pb_interleave_eo16]
+    pxor              m8, m8
+    mova              m9, [max_pixels_%3]
+%endif
+%endif
 .loop:
+%if cpuflag(avx2)
+    MC_4TAP_H_EO_AVX2 %3, m4, m5
+%if %3 == 8
+    pmulhrsw          m0, m6
+    pmulhrsw          m1, m6
+    packuswb          m0, m1
+    pshufb            m0, m7
+%else
+    pshufb            m0, m7
+    pmulhrsw          m0, m6
+    CLIPW             m0, m8, m9
+%endif
+%else
     MC_4TAP_LOAD      %3, srcq-%%stride, %%stride, %2
     MC_4TAP_COMPUTE   %3, %2, m4, m5
     UNI_COMPUTE       %2, %3, m0, m1, m6
+%endif
     PEL_%3STORE%2   dstq, m0, m1
     add             dstq, dststrideq             ; dst += dststride
     add             srcq, srcstrideq             ; src += srcstride
@@ -672,6 +788,62 @@ cglobal %1_put_4tap_hv%2_%3, 7, 8, 16 , dst, dststride, src, srcstride, height, 
 %assign %%stride ((%3 + 7)/8)
     sub                 srcq, srcstrideq
     MC_4TAP_HV_FILTER    %3
+%if cpuflag(avx2)
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                 m8, m1
+%endif
+    mova                 m4, m0
+    add                srcq, srcstrideq
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                 m9, m1
+%endif
+    mova                 m5, m0
+    add                srcq, srcstrideq
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                m10, m1
+%endif
+    mova                 m6, m0
+    add                srcq, srcstrideq
+.loop:
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                m11, m1
+%endif
+    mova                 m7, m0
+    punpcklwd            m0, m4, m5
+    punpcklwd            m2, m6, m7
+    punpckhwd            m1, m4, m5
+    punpckhwd            m3, m6, m7
+    MC_4TAP_COMPUTE      14, %2, m12, m13
+%if %3 == 8
+    punpcklwd            m4, m8, m9
+    punpcklwd            m2, m10, m11
+    punpckhwd            m8, m8, m9
+    punpckhwd            m3, m10, m11
+    MC_4TAP_COMPUTE      14, %2, m12, m13, m4, m2, m8, m3
+    punpcklwd            m2, m0, m4
+    punpckhwd            m4, m0, m4
+    vperm2i128           m3, m2, m4, q0301
+    vinserti128          m2, m2, xm4, 1
+    PEL_10STORE%2      dstq, m2, m3
+%else
+    pshufb               m0, [pb_interleave_eo16]
+    PEL_10STORE%2      dstq, m0, m1
+%endif
+    mova                 m4, m5
+    mova                 m5, m6
+    mova                 m6, m7
+%if %3 == 8
+    mova                 m8, m9
+    mova                 m9, m10
+    mova                m10, m11
+%endif
+    LOOP_END            dst, src, srcstride
+    RET
+%else
     MC_4TAP_LOAD         %3, srcq-%%stride, %%stride, %2
     MC_4TAP_COMPUTE      %3, %2, m14, m15
 %if (%2 > 8 && (%3 == 8))
@@ -713,13 +885,7 @@ cglobal %1_put_4tap_hv%2_%3, 7, 8, 16 , dst, dststride, src, srcstride, height, 
     punpckhwd         m8, m8, m9
     punpckhwd         m3, m10, m11
     MC_4TAP_COMPUTE      14, %2, m12, m13, m4, m2, m8, m3
-%if cpuflag(avx2)
-    vinserti128       m2, m0, xm4, 1
-    vperm2i128        m3, m0, m4, q0301
-    PEL_10STORE%2     dstq, m2, m3
-%else
     PEL_10STORE%2     dstq, m0, m4
-%endif
 %else
     PEL_10STORE%2     dstq, m0, m1
 %endif
@@ -733,11 +899,69 @@ cglobal %1_put_4tap_hv%2_%3, 7, 8, 16 , dst, dststride, src, srcstride, height, 
 %endif
     LOOP_END         dst, src, srcstride
     RET
+%endif
 
 cglobal %1_put_uni_4tap_hv%2_%3, 7, 8, 16 , dst, dststride, src, srcstride, height, hf, vf, r3src
 %assign %%stride ((%3 + 7)/8)
     sub                srcq, srcstrideq
     MC_4TAP_HV_FILTER    %3
+%if cpuflag(avx2)
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                 m8, m1
+%endif
+    mova                 m4, m0
+    add                srcq, srcstrideq
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                 m9, m1
+%endif
+    mova                 m5, m0
+    add                srcq, srcstrideq
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                m10, m1
+%endif
+    mova                 m6, m0
+    add                srcq, srcstrideq
+.loop:
+    MC_4TAP_H_EO_AVX2    %3, m14, m15
+%if %3 == 8
+    mova                m11, m1
+%endif
+    mova                 m7, m0
+    punpcklwd            m0, m4, m5
+    punpcklwd            m2, m6, m7
+    punpckhwd            m1, m4, m5
+    punpckhwd            m3, m6, m7
+    MC_4TAP_COMPUTE      14, %2, m12, m13
+%if %3 == 8
+    punpcklwd            m4, m8, m9
+    punpcklwd            m2, m10, m11
+    punpckhwd            m8, m8, m9
+    punpckhwd            m3, m10, m11
+    MC_4TAP_COMPUTE      14, %2, m12, m13, m4, m2, m8, m3
+    UNI_COMPUTE          %2, %3, m0, m4, [scale_%3]
+    pshufb               m0, [pb_interleave_eo8]
+%else
+    pshufb               m0, [pb_interleave_eo16]
+    UNI_COMPUTE          %2, %3, m0, m1, [scale_%3]
+%endif
+    PEL_%3STORE%2      dstq, m0, m1
+    mova                 m4, m5
+    mova                 m5, m6
+    mova                 m6, m7
+%if %3 == 8
+    mova                 m8, m9
+    mova                 m9, m10
+    mova                m10, m11
+%endif
+    add                dstq, dststrideq
+    add                srcq, srcstrideq
+    dec             heightd
+    jnz               .loop
+    RET
+%else
     MC_4TAP_LOAD         %3, srcq-%%stride, %%stride, %2
     MC_4TAP_COMPUTE      %3, %2, m14, m15
 %if (%2 > 8 && (%3 == 8))
@@ -797,6 +1021,7 @@ cglobal %1_put_uni_4tap_hv%2_%3, 7, 8, 16 , dst, dststride, src, srcstride, heig
     dec             heightd                         ; cmp height
     jnz               .loop                         ; height loop
     RET
+%endif
 %endmacro
 
 ; ******************************
@@ -807,13 +1032,29 @@ cglobal %1_put_uni_4tap_hv%2_%3, 7, 8, 16 , dst, dststride, src, srcstride, heig
 %macro PUT_8TAP 3
 cglobal %1_put_8tap_h%2_%3, 6, 6, 16, dst, dststride, src, srcstride, height, hf
     MC_8TAP_FILTER          %3, hf
+%if cpuflag(avx2) && %3 > 8
+    mova                   m10, [pb_interleave_eo16]
+%endif
 .loop:
+%if cpuflag(avx2)
+    MC_8TAP_H_EO_AVX2       %3
+%if %3 == 8
+    SBUTTERFLY              wd, 0, 1, 2
+    vperm2i128              m2, m0, m1, q0301
+    vinserti128             m0, m0, xm1, 1
+    PEL_10STORE%2         dstq, m0, m2
+%else
+    pshufb                  m0, m10
+    PEL_10STORE%2         dstq, m0, m1
+%endif
+%else
     MC_8TAP_H_LOAD          %3, srcq, %2, 10
     MC_8TAP_COMPUTE         %2, %3, 1
 %if %3 > 8
     packssdw                m0, m1
 %endif
     PEL_10STORE%2         dstq, m0, m1
+%endif
     LOOP_END               dst, src, srcstride
     RET
 
@@ -824,13 +1065,36 @@ cglobal %1_put_8tap_h%2_%3, 6, 6, 16, dst, dststride, src, srcstride, height, hf
 cglobal %1_put_uni_8tap_h%2_%3, 6, 7, 16 , dst, dststride, src, srcstride, height, hf
     mova                 m9, [scale_%3]
     MC_8TAP_FILTER       %3, hf
+%if cpuflag(avx2)
+%if %3 == 8
+    mova                m10, [pb_interleave_eo8]
+%else
+    mova                m10, [pb_interleave_eo16]
+    pxor                 m8, m8
+    mova                m11, [max_pixels_%3]
+%endif
+%endif
 .loop:
+%if cpuflag(avx2)
+    MC_8TAP_H_EO_AVX2    %3
+%if %3 == 8
+    pmulhrsw             m0, m9
+    pmulhrsw             m1, m9
+    packuswb             m0, m1
+    pshufb               m0, m10
+%else
+    pshufb               m0, m10
+    pmulhrsw             m0, m9
+    CLIPW                m0, m8, m11
+%endif
+%else
     MC_8TAP_H_LOAD       %3, srcq, %2, 10
     MC_8TAP_COMPUTE      %2, %3
 %if %3 > 8
     packssdw             m0, m1
 %endif
     UNI_COMPUTE          %2, %3, m0, m1, m9
+%endif
     PEL_%3STORE%2      dstq, m0, m1
     add                dstq, dststrideq             ; dst += dststride
     add                srcq, srcstrideq             ; src += srcstride
@@ -895,6 +1159,53 @@ cglobal %1_put_8tap_hv%2_%3, 7, 8, 16, 0 - mmsize*8, dst, dststride, src, srcstr
     lea                  r3srcq, [srcstrideq*3]
     sub                    srcq, r3srcq
 
+%if cpuflag(avx2)
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                     m8, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                     m9, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m10, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m11, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m12, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m13, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m14, m0
+    add                    srcq, srcstrideq
+.loop:
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m15, m0
+    punpcklwd                m0, m8, m9
+    punpcklwd                m2, m10, m11
+    punpcklwd                m4, m12, m13
+    punpcklwd                m6, m14, m15
+    punpckhwd                m1, m8, m9
+    punpckhwd                m3, m10, m11
+    punpckhwd                m5, m12, m13
+    punpckhwd                m7, m14, m15
+    mova                     m8, m9
+    mova                     m9, m10
+    mova                    m10, m11
+    mova                    m11, m12
+    mova                    m12, m13
+    mova                    m13, m14
+    mova                    m14, m15
+    MC_8TAP_HV_COMPUTE       %2, 14, vf, ackssdw
+    pshufb                   m0, [pb_interleave_eo16]
+    PEL_10STORE%2          dstq, m0, m1
+
+    LOOP_END                dst, src, srcstride
+    RET
+%else
     MC_8TAP_H_LOAD           %3, srcq, %2, 15
     MC_8TAP_HV_COMPUTE       %2, %3, hf, ackssdw
     SWAP                     m8, m0
@@ -959,6 +1270,7 @@ cglobal %1_put_8tap_hv%2_%3, 7, 8, 16, 0 - mmsize*8, dst, dststride, src, srcstr
 
     LOOP_END                dst, src, srcstride
     RET
+%endif
 
 
 cglobal %1_put_uni_8tap_hv%2_%3, 7, 9, 16, 0 - 8*mmsize, dst, dststride, src, srcstride, height, hf, vf, r3src
@@ -968,6 +1280,57 @@ cglobal %1_put_uni_8tap_hv%2_%3, 7, 9, 16, 0 - 8*mmsize, dst, dststride, src, sr
     lea                     vfq, [rsp + 4*mmsize]
     lea           r3srcq, [srcstrideq*3]
     sub             srcq, r3srcq
+%if cpuflag(avx2)
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                     m8, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                     m9, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m10, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m11, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m12, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m13, m0
+    add                    srcq, srcstrideq
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m14, m0
+    add                    srcq, srcstrideq
+.loop:
+    MC_8TAP_HV_H_EO_AVX2     %3
+    mova                    m15, m0
+    punpcklwd                m0, m8, m9
+    punpcklwd                m2, m10, m11
+    punpcklwd                m4, m12, m13
+    punpcklwd                m6, m14, m15
+    punpckhwd                m1, m8, m9
+    punpckhwd                m3, m10, m11
+    punpckhwd                m5, m12, m13
+    punpckhwd                m7, m14, m15
+    MC_8TAP_HV_COMPUTE       %2, 14, vf, ackusdw
+    pshufb                   m0, [pb_interleave_eo16]
+    UNI_COMPUTE              %2, %3, m0, m1, [scale_%3]
+    PEL_%3STORE%2          dstq, m0, m1
+
+    mova                     m8, m9
+    mova                     m9, m10
+    mova                    m10, m11
+    mova                    m11, m12
+    mova                    m12, m13
+    mova                    m13, m14
+    mova                    m14, m15
+    add                    dstq, dststrideq
+    add                    srcq, srcstrideq
+    dec                 heightd
+    jnz                   .loop
+    RET
+%else
     MC_8TAP_H_LOAD       %3, srcq, %2, 15
     MC_8TAP_HV_COMPUTE   %2, %3, hf, ackssdw
     SWAP              m8, m0
@@ -1036,6 +1399,7 @@ cglobal %1_put_uni_8tap_hv%2_%3, 7, 9, 16, 0 - 8*mmsize, dst, dststride, src, sr
     dec          heightd                         ; cmp height
     jnz               .loop                      ; height loop
     RET
+%endif
 
 %endmacro
 
