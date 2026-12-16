@@ -5,7 +5,7 @@
 **A performance-engineered, strictly LGPL-2.1+, drop-in ABI-compatible fork of upstream FFmpeg `release/9.1`** — built for [Deckard Player](https://deckardplayer.com/ffmpeg/) and published openly for the community.
 
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/ (Daily Progress Log: https://deckardplayer.com/ffmpeg/?tab=progress)
-- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p5`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p5) (32 atomic optimization commits on top of upstream `release/9.1` `0cad0744d7`)
+- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p6`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p6) (33 atomic commits on top of upstream `release/9.1` `0cad0744d7`; adds LGPL Blu-ray `VC-1`/`WVC1` & `WMV3` + 8 D3D11VA/D3D12VA/DXVA2 hwaccels for `+123 KiB` compressed ZIP)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
 - **Complete Research Catalog (28 Findings, 6 Rejected Experiments & Roadmap):** [`RESEARCH.md`](RESEARCH.md)
 - **Standalone Upstreamable Patch Series (5 Verified Patches for `code.ffmpeg.org` / `ffmpeg-devel`):** [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md)
@@ -207,7 +207,7 @@ All Phase 4 commits (`674eccb29f` -> `cc960e6463`) are verified **3/3 GREEN in C
 
 ## Reproduce on Your Own Machine with the Exact Same Public Real Footage (No Synthetic Files)
 
-**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p5) (or build from source below) and run:
+**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p6) (or build from source below) and run:
 
 ```powershell
 # Auto-downloads official BtbN FFmpeg 9.1 (GCC) + SHA-256-verified real 1080p/4K public corpus
@@ -235,7 +235,7 @@ bash bench/run_public_bench.sh ./build
 
 Media players, NLEs, broadcast pipelines, and transcoders (**mpv**, **VLC**, **OBS Studio**, **Jellyfin**, **Blender VSE**, **Kdenlive**, **Shotcut**, **HandBrake**) can evaluate `deckard-ffmpeg` directly:
 - **Linux / macOS:** Build `deckard/9.1` with your standard upstream `./configure` flags — all portable C demux/threading/VP9/HEVC improvements and x86_64 AVX2 / ARM64 NEON SIMD activate automatically via runtime CPUID.
-- **Windows x64:** Drop the 6 LGPL DLLs from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p5) beside any FFmpeg 9.1-linked binary, or build with your own codec matrix via `scripts/build_win64_msvc.ps1`.
+- **Windows x64:** Drop the 6 LGPL DLLs from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p6) beside any FFmpeg 9.1-linked binary, or build with your own codec matrix via `scripts/build_win64_msvc.ps1`.
 - **Upstreaming:** Prefer cherry-picking individual fixes into upstream FFmpeg? See [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) for our 5 standalone, `checkasm`-verified patches tested clean against upstream `release/9.1`.
 
 ## Building & Staying Synced with Upstream

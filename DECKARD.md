@@ -24,7 +24,7 @@ This repository contains the customized FFmpeg source code (`deckard-ffmpeg`, br
 
 ---
 
-## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p5`)
+## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p6`)
 
 All modifications are isolated as clean, atomic, upstreamable commits with zero public ABI breaks, zero GPL code, and runtime CPUID dispatch (zero global `/arch:AVX2`):
 
@@ -69,6 +69,9 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 ### Phase 5 (`deckard-9.1-p5`)
 31. **`c6173bd974` — `x86/h264qpel: add 256-bit YMM AVX2 8-bit/10-bit qpel16 and fused qpel8_v_l2`:** Adds 64 runtime-dispatched AVX2 H.264 motion-compensation kernels (all 30 8-bit `qpel16` + all 30 10-bit `qpel16` `mc01..mc33` in 256-bit YMM, plus 4 pure-XMM VEX fused `qpel8_v_lowpass_l2` `mc01/03` eliminating stack temp round-trips). Verified bit-exact in unmodified Linux x86_64 GCC `checkasm --test=h264qpel --bench` (Intel Xeon 6975P-C, zero PGO) at **`1.56x–1.99x`** (8-bit) and **`1.93x–2.43x`** (10-bit) faster than upstream hand-written SSSE3/SSE2 assembly (`mc00_10` and 2-row-packed `qpel8_h/hv2` were empirically pruned for zero regressions).
 32. **`eaa640b5f0` — `x86/h264dsp: add AVX2 10-bit v_deblock, 10-bit idct8, and 8-bit idct8_dc/add4`:** Adds single-pass 256-bit YMM 10-bit `deblock_v_luma_10_avx2` (`34.2 -> 24.2`, **`1.41x`** vs AVX), zero-stack-spill 256-bit YMM 10-bit `idct8_add_10_avx2` (`67.2 -> 63.1`, **`1.07x`** vs AVX), pure-XMM 8-bit `idct8_dc_add_8_avx2` (`10.2 -> 5.0`, **`2.04x`** vs 1997 MMXEXT), and dual-block 256-bit YMM 8-bit `idct8_add4_8_avx2`. Zero-PGO identical-binary real 4K H.264 8-bit `-threads 1` decode: **`+2.1%`** on Linux GCC Xeon 6975P-C (`jf_4k_avc_40m.mp4`) and **`+7.0%`** on Win64 Intel i7-7800X (100 Mbps 4K H.264), bit-exact SHA-256 parity. See [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) for all 5 standalone upstreamable patches.
+
+### Phase 6 (`deckard-9.1-p6`)
+33. **Build matrix (`scripts/build_win64_msvc.ps1`):** Enables native strictly-LGPL-2.1+ Blu-ray `vc1` (`WVC1`) and `wmv3` decoders (sharing 100% of VC-1's object code), `vc1` parser, and all 8 `vc1`/`wmv3` `d3d11va`/`d3d11va2`/`d3d12va`/`dxva2` hardware accelerators (`+123.3 KiB` compressed ZIP, `10.46 MiB` total uncompressed 6-DLL footprint).
 
 ### Build & Profile-Guided Optimization (`scripts/build_win64_msvc.ps1`)
 - Per-DLL `/GENPROFILE:PGD=...` -> multi-workload training -> `/USEPROFILE:PGD=...,AGGRESSIVE`.
