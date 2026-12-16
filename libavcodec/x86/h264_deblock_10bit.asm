@@ -387,6 +387,77 @@ DEBLOCK_LUMA_64
 INIT_XMM avx
 DEBLOCK_LUMA_64
 %endif
+
+%if HAVE_AVX2_EXTERNAL
+; 256-bit YMM AVX2 10-bit H.264 deblocking: processes all 16 10-bit pixels in ONE pass (no loop)
+%macro LOAD_AB_YMM 4 ; reg_idx1, reg_idx2, alpha_gpr, beta_gpr
+    movd          xm%1, %3
+    movd          xm%2, %4
+    vpbroadcastw   m%1, xm%1
+    vpbroadcastw   m%2, xm%2
+%endmacro
+
+%macro LOAD_TC_YMM 2 ; reg_idx, tc0_ptr (4 int8_t -> 16 int16_t words = [t0*4, t1*4 | t2*4, t3*4])
+    movd          xm%1, [%2]
+    punpcklbw     xm%1, xm%1
+    psraw         xm%1, 6
+    punpcklwd     xm%1, xm%1
+    vpermq         m%1,  m%1, 0x50
+    pshufd         m%1,  m%1, 0x50
+%endmacro
+
+%macro DEBLOCK_LUMA_INTER_YMM 0
+    LOAD_MASK     m0, m1, m2, m3, m12, m13, m7, m4, m6
+    LOAD_TC_YMM   6, r4
+    DIFF_LT       m8, m1, m13, m10, m4
+    DIFF_LT       m9, m2, m13, m11, m4
+    pand          m6, m7
+
+    mova         m14, m6
+    pxor          m4, m4
+    pcmpgtw       m6, m4
+    pand          m6, m14
+
+    pand          m5, m10, m6
+    LUMA_Q1       m8, m0, m1, m2, m5, m4
+
+    pand          m5, m11, m6
+    LUMA_Q1       m9, m3, m1, m2, m5, m4
+
+    pxor          m4, m4
+    psubw         m6, m10
+    pcmpgtw       m4, m14
+    pandn         m4, m7
+    psubw         m6, m11
+    pand          m4, m6
+    DEBLOCK_P0_Q0 m1, m2, m0, m3, m4, m5, m6
+
+    SWAP           0, 8
+    SWAP           3, 9
+%endmacro
+
+INIT_YMM avx2
+cglobal deblock_v_luma_10, 5,5,15
+    shl          r2d, 2
+    shl          r3d, 2
+    LOAD_AB_YMM  12, 13, r2d, r3d
+    mov           r2, r0
+    sub           r0, r1
+    sub           r0, r1
+    sub           r0, r1
+    movu          m8, [r0]
+    movu          m0, [r0+r1]
+    movu          m1, [r0+r1*2]
+    movu          m2, [r2]
+    movu          m3, [r2+r1]
+    movu          m9, [r2+r1*2]
+    DEBLOCK_LUMA_INTER_YMM
+    movu     [r0+r1], m0
+    movu   [r0+r1*2], m1
+    movu        [r2], m2
+    movu     [r2+r1], m3
+    RET
+%endif ; HAVE_AVX2_EXTERNAL
 %endif
 
 %macro SWAPMOVA 2

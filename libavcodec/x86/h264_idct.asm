@@ -749,3 +749,209 @@ RET
 
 IDCT_XMM sse2
 IDCT_XMM avx
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+
+SECTION_RODATA 32
+pw_32_y: times 16 dw 32
+
+SECTION .text
+
+; Pure XMM AVX2 8x8 DC add (zero 1997 MMX, zero emms state transition!)
+%macro IDCT8_DC_ADD_XMM 4 ; dst, block, stride, tmp_gpr
+    movsx        %4d, word [%2]
+    mov   dword [%2], 0
+    add          %4d, 32
+    sar          %4d, 6
+    movd         xm0, %4d
+    vpbroadcastw xm0, xm0
+    pxor         xm1, xm1
+    psubw        xm1, xm0
+    packuswb     xm0, xm0
+    packuswb     xm1, xm1
+    lea           %4, [%3*3]
+    movq         xm2, [%1]
+    movq         xm3, [%1+%3]
+    movq         xm4, [%1+%3*2]
+    movq         xm5, [%1+%4]
+    paddusb      xm2, xm0
+    paddusb      xm3, xm0
+    paddusb      xm4, xm0
+    paddusb      xm5, xm0
+    psubusb      xm2, xm1
+    psubusb      xm3, xm1
+    psubusb      xm4, xm1
+    psubusb      xm5, xm1
+    movq        [%1], xm2
+    movq     [%1+%3], xm3
+    movq   [%1+%3*2], xm4
+    movq     [%1+%4], xm5
+    lea           %1, [%1+%3*4]
+    movq         xm2, [%1]
+    movq         xm3, [%1+%3]
+    movq         xm4, [%1+%3*2]
+    movq         xm5, [%1+%4]
+    paddusb      xm2, xm0
+    paddusb      xm3, xm0
+    paddusb      xm4, xm0
+    paddusb      xm5, xm0
+    psubusb      xm2, xm1
+    psubusb      xm3, xm1
+    psubusb      xm4, xm1
+    psubusb      xm5, xm1
+    movq        [%1], xm2
+    movq     [%1+%3], xm3
+    movq   [%1+%3*2], xm4
+    movq     [%1+%4], xm5
+%endmacro
+
+INIT_XMM avx2
+cglobal h264_idct8_dc_add_8, 3,4,6
+    IDCT8_DC_ADD_XMM r0, r1, r2, r3
+    RET
+
+cglobal h264_idct8_add_8, 3,4,10
+    IDCT8_ADD_SSE r0, r1, r2, r3
+    RET
+
+; Dual-block 256-bit YMM AVX2 8x8 IDCT+add: processes TWO 8x8 blocks (blkA in lane 0, blkB in lane 1)
+; In: r6=dstA, r7=dstB, r2=blkA (blkB = r2+128), r3=stride
+; Clobbers: r6, r7, r8, m0..m11
+INIT_YMM avx2
+%macro STORE_DIFF_XMM_PAIR 6 ; xmm_a, xmm_b, dstA_expr, dstB_expr, zero_xmm, tmp_xmm
+    psraw         %1, 6
+    psraw         %2, 6
+    movq          %6, [%3]
+    punpcklbw     %6, %5
+    paddw         %6, %1
+    packuswb      %6, %5
+    movq        [%3], %6
+    movq          %6, [%4]
+    punpcklbw     %6, %5
+    paddw         %6, %2
+    packuswb      %6, %5
+    movq        [%4], %6
+%endmacro
+
+h264_idct8_add2_8_avx2:
+    movu         xm7, [r2+112]
+    vinserti128   m7, [r2+240], 1
+    movu         xm6, [r2+ 96]
+    vinserti128   m6, [r2+224], 1
+    movu         xm5, [r2+ 80]
+    vinserti128   m5, [r2+208], 1
+    movu         xm3, [r2+ 48]
+    vinserti128   m3, [r2+176], 1
+    movu         xm2, [r2+ 32]
+    vinserti128   m2, [r2+160], 1
+    movu         xm1, [r2+ 16]
+    vinserti128   m1, [r2+144], 1
+    movu         xm8, [r2+  0]
+    vinserti128   m8, [r2+128], 1
+    movu         xm9, [r2+ 64]
+    vinserti128   m9, [r2+192], 1
+
+    IDCT8_1D      m8, m9
+    TRANSPOSE8x8W  0, 1, 2, 3, 4, 5, 6, 7, 8
+    paddw         m0, [pw_32_y]
+    mova          m8, m0
+    mova          m9, m4
+    IDCT8_1D      m8, m9
+
+    ; Zero both 128-byte blocks (256 bytes = 8 YMM stores)
+    pxor         m10, m10
+    movu    [r2+  0], m10
+    movu    [r2+ 32], m10
+    movu    [r2+ 64], m10
+    movu    [r2+ 96], m10
+    movu    [r2+128], m10
+    movu    [r2+160], m10
+    movu    [r2+192], m10
+    movu    [r2+224], m10
+
+    lea           r8, [r3*3]
+    ; Rows 0..3
+    vextracti128 xm8, m0, 1
+    STORE_DIFF_XMM_PAIR xm0, xm8, r6,      r7,      xm10, xm11
+    vextracti128 xm8, m1, 1
+    STORE_DIFF_XMM_PAIR xm1, xm8, r6+r3,   r7+r3,   xm10, xm11
+    vextracti128 xm8, m2, 1
+    STORE_DIFF_XMM_PAIR xm2, xm8, r6+r3*2, r7+r3*2, xm10, xm11
+    vextracti128 xm8, m3, 1
+    STORE_DIFF_XMM_PAIR xm3, xm8, r6+r8,   r7+r8,   xm10, xm11
+    ; Rows 4..7
+    lea           r6, [r6+r3*4]
+    lea           r7, [r7+r3*4]
+    vextracti128 xm8, m4, 1
+    STORE_DIFF_XMM_PAIR xm4, xm8, r6,      r7,      xm10, xm11
+    vextracti128 xm8, m5, 1
+    STORE_DIFF_XMM_PAIR xm5, xm8, r6+r3,   r7+r3,   xm10, xm11
+    vextracti128 xm8, m6, 1
+    STORE_DIFF_XMM_PAIR xm6, xm8, r6+r3*2, r7+r3*2, xm10, xm11
+    vextracti128 xm8, m7, 1
+    STORE_DIFF_XMM_PAIR xm7, xm8, r6+r8,   r7+r8,   xm10, xm11
+    ret
+
+; Single-block XMM AVX2 fallback helper: r6=dst, r2=blk, r3=stride, r8=tmp
+INIT_XMM avx2
+h264_idct8_add1_8_avx2:
+    IDCT8_ADD_SSE r6, r2, r3, r8
+    ret
+
+; Helper macro for processing a pair of 8x8 blocks (idxA, idxB, scanOffA, scanOffB)
+%macro ADD4_PAIR_AVX2 4
+    movzx        r5d, byte [r4+%3]
+    movzx        r8d, byte [r4+%4]
+    ; Fast dual-block YMM path whenever BOTH blocks are non-zero AC (or non-DC-only):
+    test         r5d, r5d
+    jz .onlyB_%1
+    test         r8d, r8d
+    jz .onlyA_%1
+    ; Both non-zero! If both > 1 (or DC==0), run dual-block YMM directly
+    mov          r6d, dword [r1+%1*4]
+    mov          r7d, dword [r1+%2*4]
+    add           r6, r0
+    add           r7, r0
+    call h264_idct8_add2_8_avx2
+    jmp .done_%1
+
+.onlyA_%1:
+    mov          r6d, dword [r1+%1*4]
+    add           r6, r0
+    cmp          r5d, 1
+    jne .acA_%1
+    cmp    word [r2], 0
+    je .acA_%1
+    IDCT8_DC_ADD_XMM r6, r2, r3, r8
+    jmp .done_%1
+.acA_%1:
+    call h264_idct8_add1_8_avx2
+    jmp .done_%1
+
+.onlyB_%1:
+    test         r8d, r8d
+    jz .done_%1
+    mov          r6d, dword [r1+%2*4]
+    add           r6, r0
+    add           r2, 128
+    cmp          r8d, 1
+    jne .acB_%1
+    cmp    word [r2], 0
+    je .acB_%1
+    IDCT8_DC_ADD_XMM r6, r2, r3, r8
+    sub           r2, 128
+    jmp .done_%1
+.acB_%1:
+    call h264_idct8_add1_8_avx2
+    sub           r2, 128
+.done_%1:
+%endmacro
+
+INIT_YMM avx2
+cglobal h264_idct8_add4_8, 5,9,12
+    ADD4_PAIR_AVX2  0,  4, 4+1*8, 6+1*8
+    add           r2, 256
+    ADD4_PAIR_AVX2  8, 12, 4+3*8, 6+3*8
+    RET
+
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL

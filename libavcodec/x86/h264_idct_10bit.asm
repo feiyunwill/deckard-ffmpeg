@@ -646,3 +646,225 @@ IDCT8_ADD4
 INIT_XMM avx
 IDCT8_ADD4
 %endif
+
+%if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+; 256-bit YMM AVX2 10-bit H.264 8x8 IDCT: entire 8x8 int32 block in m0..m7, ZERO stack spills!
+%macro IDCT8_1D_YMM 2
+    SWAP      0, 1
+    psrad     m4, m5, 1
+    psrad     m1, m0, 1
+    paddd     m4, m5
+    paddd     m1, m0
+    paddd     m4, m7
+    paddd     m1, m5
+    psubd     m4, m0
+    paddd     m1, m3
+
+    psubd     m0, m3
+    psubd     m5, m3
+    paddd     m0, m7
+    psubd     m5, m7
+    psrad     m3, 1
+    psrad     m7, 1
+    psubd     m0, m3
+    psubd     m5, m7
+
+    SWAP      1, 7
+    psrad     m1, m7, 2
+    psrad     m3, m4, 2
+    paddd     m3, m0
+    psrad     m0, 2
+    paddd     m1, m5
+    psrad     m5, 2
+    psubd     m0, m4
+    psubd     m7, m5
+
+    SWAP      5, 6
+    psrad     m4, m2, 1
+    psrad     m6, m5, 1
+    psubd     m4, m5
+    paddd     m6, m2
+
+    movu      m2, %1
+    movu      m5, %2
+    SUMSUB_BA d, 5, 2
+    SUMSUB_BA d, 6, 5
+    SUMSUB_BA d, 4, 2
+    SUMSUB_BA d, 7, 6
+    SUMSUB_BA d, 0, 4
+    SUMSUB_BA d, 3, 2
+    SUMSUB_BA d, 1, 5
+    SWAP      7, 6, 4, 5, 2, 3, 1, 0 ; 70315246 -> 01234567
+%endmacro
+
+; Full in-register 8x8 int32 YMM transpose on m0..m7 using m8..m11
+%macro TRANSPOSE8x8D_YMM 0
+    punpckldq  m8, m0, m1
+    punpckhdq  m9, m0, m1
+    punpckldq m10, m2, m3
+    punpckhdq m11, m2, m3
+    punpcklqdq m0, m8, m10
+    punpckhqdq m1, m8, m10
+    punpcklqdq m2, m9, m11
+    punpckhqdq m3, m9, m11
+
+    punpckldq  m8, m4, m5
+    punpckhdq  m9, m4, m5
+    punpckldq m10, m6, m7
+    punpckhdq m11, m6, m7
+    punpcklqdq m4, m8, m10
+    punpckhqdq m5, m8, m10
+    punpcklqdq m6, m9, m11
+    punpckhqdq m7, m9, m11
+
+    vperm2i128  m8, m0, m4, 0x20
+    vperm2i128  m4, m0, m4, 0x31
+    vperm2i128  m9, m1, m5, 0x20
+    vperm2i128  m5, m1, m5, 0x31
+    vperm2i128 m10, m2, m6, 0x20
+    vperm2i128  m6, m2, m6, 0x31
+    vperm2i128 m11, m3, m7, 0x20
+    vperm2i128  m7, m3, m7, 0x31
+    mova        m0, m8
+    mova        m1, m9
+    mova        m2, m10
+    mova        m3, m11
+%endmacro
+
+%macro STORE_IDCT8_10_ROW 4 ; ymm_row, dst_expr, zero_xmm, max_xmm (clobbers xm8)
+    psrad        %1, 6
+    vextracti128 xm8, %1, 1
+    packssdw     x%1, x%1, xm8
+    paddsw       x%1, [%2]
+    CLIPW        x%1, %3, %4
+    movu        [%2], x%1
+%endmacro
+
+INIT_YMM avx2
+cglobal h264_idct8_add_10, 3,4,12
+    call h264_idct8_add1_10_avx2
+    RET
+
+ALIGN 16
+h264_idct8_add1_10_avx2:
+    add   dword [r1], 32
+    movu         m7, [r1+224]
+    movu         m6, [r1+192]
+    movu         m5, [r1+160]
+    movu         m3, [r1+ 96]
+    movu         m2, [r1+ 64]
+    movu         m1, [r1+ 32]
+    IDCT8_1D_YMM [r1], [r1+128]
+
+    TRANSPOSE8x8D_YMM
+
+    mova         m8, m0
+    mova         m9, m4
+    IDCT8_1D_YMM m8, m9
+
+    pxor         m9, m9
+    mova       xm10, [pw_pixel_max]
+    movu   [r1+  0], m9
+    movu   [r1+ 32], m9
+    movu   [r1+ 64], m9
+    movu   [r1+ 96], m9
+    movu   [r1+128], m9
+    movu   [r1+160], m9
+    movu   [r1+192], m9
+    movu   [r1+224], m9
+
+    lea          r3, [r2*3]
+    ; Row 0..3
+    psrad        m0, 6
+    vextracti128 xm8, m0, 1
+    packssdw    xm0, xm0, xm8
+    paddsw      xm0, [r0]
+    CLIPW       xm0, xm9, xm10
+    movu       [r0], xm0
+
+    psrad        m1, 6
+    vextracti128 xm8, m1, 1
+    packssdw    xm1, xm1, xm8
+    paddsw      xm1, [r0+r2]
+    CLIPW       xm1, xm9, xm10
+    movu    [r0+r2], xm1
+
+    psrad        m2, 6
+    vextracti128 xm8, m2, 1
+    packssdw    xm2, xm2, xm8
+    paddsw      xm2, [r0+r2*2]
+    CLIPW       xm2, xm9, xm10
+    movu  [r0+r2*2], xm2
+
+    psrad        m3, 6
+    vextracti128 xm8, m3, 1
+    packssdw    xm3, xm3, xm8
+    paddsw      xm3, [r0+r3]
+    CLIPW       xm3, xm9, xm10
+    movu    [r0+r3], xm3
+
+    lea          r0, [r0+r2*4]
+    ; Row 4..7
+    psrad        m4, 6
+    vextracti128 xm8, m4, 1
+    packssdw    xm4, xm4, xm8
+    paddsw      xm4, [r0]
+    CLIPW       xm4, xm9, xm10
+    movu       [r0], xm4
+
+    psrad        m5, 6
+    vextracti128 xm8, m5, 1
+    packssdw    xm5, xm5, xm8
+    paddsw      xm5, [r0+r2]
+    CLIPW       xm5, xm9, xm10
+    movu    [r0+r2], xm5
+
+    psrad        m6, 6
+    vextracti128 xm8, m6, 1
+    packssdw    xm6, xm6, xm8
+    paddsw      xm6, [r0+r2*2]
+    CLIPW       xm6, xm9, xm10
+    movu  [r0+r2*2], xm6
+
+    psrad        m7, 6
+    vextracti128 xm8, m7, 1
+    packssdw    xm7, xm7, xm8
+    paddsw      xm7, [r0+r3]
+    CLIPW       xm7, xm9, xm10
+    movu    [r0+r3], xm7
+    ret
+
+cglobal h264_idct8_add4_10, 5,7,12
+    mov          r5, r0
+    mov          r6, r1
+    mov          r1, r2
+    mov          r2, r3
+    cmp byte [r4+4+1*8], 0
+    jz .skip0
+    mov         r0d, [r6+0*4]
+    add          r0, r5
+    call h264_idct8_add1_10_avx2
+.skip0:
+    add          r1, 256
+    cmp byte [r4+6+1*8], 0
+    jz .skip4
+    mov         r0d, [r6+4*4]
+    add          r0, r5
+    call h264_idct8_add1_10_avx2
+.skip4:
+    add          r1, 256
+    cmp byte [r4+4+3*8], 0
+    jz .skip8
+    mov         r0d, [r6+8*4]
+    add          r0, r5
+    call h264_idct8_add1_10_avx2
+.skip8:
+    add          r1, 256
+    cmp byte [r4+6+3*8], 0
+    jz .skip12
+    mov         r0d, [r6+12*4]
+    add          r0, r5
+    call h264_idct8_add1_10_avx2
+.skip12:
+    RET
+%endif ; ARCH_X86_64 && HAVE_AVX2_EXTERNAL

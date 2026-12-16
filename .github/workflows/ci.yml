@@ -50,6 +50,29 @@ jobs:
           HBENCH=$(./build/tests/checkasm/checkasm --test=hevc_idct --bench 2>&1)
           echo "$HBENCH"
           echo "::notice title=x86_64 HEVC IDCT AVX2 Bench::$(echo "$HBENCH" | grep -E 'hevc_idct_(16x16|32x32)_(8|10)_(c|sse2|avx|avx2)' | tr '\n' ' ')"
+          QBENCH=$(./build/tests/checkasm/checkasm --test=h264qpel --bench 2>&1)
+          echo "$QBENCH"
+          echo "::notice title=x86_64 H.264 QPel AVX2 Bench::$(echo "$QBENCH" | grep -E 'put_h264_qpel_(16_mc(10|20|02|01|11|22|12|21)|8_mc01)_(8|10)_' | tr '\n' ' ')"
+          DBENCH=$(./build/tests/checkasm/checkasm --test=h264dsp --bench 2>&1)
+          echo "$DBENCH"
+          echo "::notice title=x86_64 H.264 DSP AVX2 Bench::$(echo "$DBENCH" | grep -E '(idct8_add_10bpp|idct8_dc_add_8bpp|v_loop_filter_luma_10bpp)' | tr '\n' ' ')"
+          # Zero-PGO identical-binary real 4K60 H.264 8-bit benchmark on Linux GCC (interleaved 5-run median)
+          curl -fsSL -o /tmp/jf_4k_avc_40m.mp4 "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
+          CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
+          H1=$(LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter ./build/ffmpeg -v error -cpuflags -avx2 -threads 1 -i /tmp/jf_4k_avc_40m.mp4 -frames:v 16 -f rawvideo - | sha256sum | cut -c1-16)
+          H2=$(LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter ./build/ffmpeg -v error -threads 1 -i /tmp/jf_4k_avc_40m.mp4 -frames:v 16 -f rawvideo - | sha256sum | cut -c1-16)
+          test "$H1" = "$H2"
+          RES=$(python3 -c '
+          import subprocess, time, os
+          env = dict(os.environ, LD_LIBRARY_PATH="build/libavcodec:build/libavformat:build/libavutil:build/libswscale:build/libswresample:build/libavfilter")
+          t_no, t_y = [], []
+          for _ in range(5):
+              t0 = time.perf_counter(); subprocess.check_call(["./build/ffmpeg","-v","error","-cpuflags","-avx2","-threads","1","-i","/tmp/jf_4k_avc_40m.mp4","-frames:v","240","-c:v","rawvideo","-f","null","-"], env=env); t_no.append(time.perf_counter()-t0)
+              t0 = time.perf_counter(); subprocess.check_call(["./build/ffmpeg","-v","error","-threads","1","-i","/tmp/jf_4k_avc_40m.mp4","-frames:v","240","-c:v","rawvideo","-f","null","-"], env=env); t_y.append(time.perf_counter()-t0)
+          m0, m1 = sorted(t_no)[2], sorted(t_y)[2]
+          print(f"No-AVX2={m0:.3f}s ({240/m0:.1f} fps) vs AVX2={m1:.3f}s ({240/m1:.1f} fps) delta={((m0/m1)-1)*100:+.2f}%")
+          ')
+          echo "::notice title=Linux GCC Zero-PGO 4K60 H.264 1T ($CPU_MODEL)::$RES (240 frames, 5-run interleaved median, SHA256=${H1}==${H2})"
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity
         run: |
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
