@@ -1,0 +1,514 @@
+From 7fab8f80272b6c32f4964947a304858d8fe621fa Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Wed, 16 Dec 2026 08:19:27 +0000
+Subject: [PATCH] x86/vp9dsp: optimize AVX2 32x32 TM intra, DC-only, and sparse
+ 8x8/32x32 IDCTs
+
+Pure same-ISA AVX2-vs-AVX2 optimization over existing VP9 AVX2 assembly:
+- vp9_ipred_tm_32x32_avx2: replace 16-bit unpack/pshufb/packuswb with branchless 8-bit saturated paddusb/psubusb (A=max(top-tl,0), B=max(tl-top,0)), 4 rows/iter, 4 YMM regs (zero Win64 callee saves).
+- vp9_idct_idct_{8x8,16x16,32x32}_add_avx2 DC-only (eob==1): eliminate 16-bit unpack/pack shuffles with branchless 8-bit paddusb/psubusb (2-row-per-YMM vinserti128/vextracti128 for 16x16) and low-latency rounding shift.
+- vp9_idct_8x8_sub4_check (eob<=12): pure-pmulhrsw sparse 4x4->8x8 IDCT eliminating pmaddwd/psrad/vpermq.
+- vp9_idct_32x32_sub2 (eob<=3): rank-1 separable 32x32 IDCT computing odd_x and odd_y simultaneously in one YMM with 64-byte stack and 8-bit paddusb/psubusb output (~3.89x faster than upstream AVX2).
+
+Verified 100% bit-exact via unmodified upstream tests/checkasm --test=vp9dsp (1144/1144 passed).
+---
+ libavcodec/x86/vp9intrapred.asm  |  48 ++--
+ libavcodec/x86/vp9itxfm_avx2.asm | 361 ++++++++++++++++++++++++++-----
+ 2 files changed, 335 insertions(+), 74 deletions(-)
+
+diff --git a/libavcodec/x86/vp9intrapred.asm b/libavcodec/x86/vp9intrapred.asm
+index 22390ca831..f92fc96b11 100644
+--- a/libavcodec/x86/vp9intrapred.asm
++++ b/libavcodec/x86/vp9intrapred.asm
+@@ -1852,32 +1852,32 @@ cglobal vp9_ipred_h_32x32, 3, 5, 6, dst, stride, l
+     jge .loop
+     RET
+ 
+-cglobal vp9_ipred_tm_32x32, 4, 4, 8, dst, stride, l, a
+-    vpbroadcastd            m0, [aq-1]
+-    mova                    m7, [aq]
+-    pxor                    m1, m1
+-    vpbroadcastd            m4, [pw_m255]
+-    mov                    r3d, 15
+-    vpbroadcastd            m5, [pw_m256]
+-    pshufb                  m0, m5
+-    punpcklbw               m6, m7, m1
+-    punpckhbw               m7, m1
+-    psubw                   m6, m0
+-    psubw                   m7, m0
++cglobal vp9_ipred_tm_32x32, 4, 5, 4, dst, stride, l, a
++    mova                    m2, [aq]
++    vpbroadcastb            m3, [aq-1]
++    lea                     r4, [strideq*3]
++    psubusb                 m1, m2, m3
++    psubusb                 m2, m3, m2
++    mov                    r3d, 28
+ .loop:
+-    vpbroadcastd            m3, [lq+r3*2]
+-    pshufb                  m2, m3, m4
+-    pshufb                  m3, m5
+-    paddw                   m0, m2, m6
+-    paddw                   m2, m7
+-    paddw                   m1, m3, m6
+-    paddw                   m3, m7
+-    packuswb                m0, m2
+-    packuswb                m1, m3
++    vpbroadcastb            m0, [lq+r3q+3]
++    vpbroadcastb            m3, [lq+r3q+2]
++    paddusb                 m0, m1
++    paddusb                 m3, m1
++    psubusb                 m0, m2
++    psubusb                 m3, m2
+     mova      [dstq+strideq*0], m0
+-    mova      [dstq+strideq*1], m1
+-    lea                   dstq, [dstq+strideq*2]
+-    dec                    r3d
++    mova      [dstq+strideq*1], m3
++    vpbroadcastb            m0, [lq+r3q+1]
++    vpbroadcastb            m3, [lq+r3q+0]
++    paddusb                 m0, m1
++    paddusb                 m3, m1
++    psubusb                 m0, m2
++    psubusb                 m3, m2
++    mova      [dstq+strideq*2], m0
++    mova      [dstq+r4       ], m3
++    lea                   dstq, [dstq+strideq*4]
++    sub                    r3d, 4
+     jge .loop
+     RET
+ 
+diff --git a/libavcodec/x86/vp9itxfm_avx2.asm b/libavcodec/x86/vp9itxfm_avx2.asm
+index c5ee2426e2..812d839372 100644
+--- a/libavcodec/x86/vp9itxfm_avx2.asm
++++ b/libavcodec/x86/vp9itxfm_avx2.asm
+@@ -24,7 +24,7 @@
+ 
+ %if ARCH_X86_64 && HAVE_AVX2_EXTERNAL
+ 
+-SECTION_RODATA 16
++SECTION_RODATA 32
+ 
+ deint_shuf:  db  0,  1,  4,  5,  8,  9, 12, 13,  2,  3,  6,  7, 10, 11, 14, 15
+ 
+@@ -122,6 +122,28 @@ pw_m5520_7005:    dw  -5520,   7005
+ pw_15426_m14811:  dw  15426, -14811
+ pw_m15426_m14811: dw -15426, -14811
+ 
++ALIGN 32
++; Sparse 8x8 sub4 paired constants (16-byte XMM and 32-byte YMM)
++pw_15137_6270_ymm:  times 8 dw 15137*2
++                    times 8 dw  6270*2
++pw_16069_3196_ymm:  times 8 dw 16069*2
++                    times 8 dw  3196*2
++pw_13623_m9102_ymm: times 8 dw 13623*2
++                    times 8 dw -9102*2
++pw_15137_6270_x2:   dw 15137*2, 15137*2, 15137*2, 15137*2,  6270*2,  6270*2,  6270*2,  6270*2
++pw_16069_3196_x2:   dw 16069*2, 16069*2, 16069*2, 16069*2,  3196*2,  3196*2,  3196*2,  3196*2
++pw_13623_m9102_x2:  dw 13623*2, 13623*2, 13623*2, 13623*2, -9102*2, -9102*2, -9102*2, -9102*2
++
++; Sparse 32x32 sub2 (eob <= 3) rank-1 constants
++pw_16364_804_x2:    times 4 dw 16364*2, 804*2
++pw_sub2_s2:         dw 16069,  3196,  3196, -16069, 16069,  3196,  3196, -16069
++pw_sub2_s3:         dw 15137,  6270,  6270, -15137, 15137,  6270,  6270, -15137
++shuf_bdhf_geca:     db  0,  1,  4,  5, 12, 13,  8,  9, 10, 11, 14, 15,  6,  7,  2,  3
++shuf_kmpr_qnlj:     db  4,  5,  6,  7,  2,  3,  0,  1,  8,  9, 10, 11, 14, 15, 12, 13
++shuf_rev_w:         db 14, 15, 12, 13, 10, 11,  8,  9,  6,  7,  4,  5,  2,  3,  0,  1
++pw_16:              times 8 dw 16
++pw_32:              times 8 dw 32
++
+ SECTION .text
+ 
+ %define o_base pw_512 + 128
+@@ -296,8 +318,15 @@ cglobal vp9_i%1_i%2_%3_add, 4, 5, 0, dst, stride, c, eob, tx2
+     ; in turn performs an indirect jump to the 2nd txfm function.
+     lea tx2q, [m(vp9_i%2_%3_internal).pass2]
+ %ifidn %1_%2, dct_dct
++%ifidn %3, 8x8
++    cmp                eobd, 12
++    jg %%p1
++    cmp                eobd, 1
++    jne m(vp9_idct_8x8_sub4)
++%else
+     cmp                eobd, 1
+     jne %%p1
++%endif
+ %else
+ %if %4
+     add                eobd, %4
+@@ -437,24 +466,44 @@ ALIGN function_align
+     INV_TXFM_FN          %1, %2, 8x8
+ %ifidn %1_%2, dct_dct
+     vpbroadcastw        xm2, [cq]
+-    vpbroadcastd        xm1, [o(pw_11585x2)]
+-    vpbroadcastd        xm0, [o(pw_1024)]
++    movd                xm5, [o(pw_11585x2)]
++    pxor                xm4, xm4
+     mov           word [cq], 0
+-    pmulhrsw            xm2, xm1
+-    add                 r3d, 3
+-    pmulhrsw            xm2, xm1
+-    pmulhrsw            xm2, xm0
+-.dconly_loop:
+-    pmovzxbw            xm0, [dstq+strideq*0]
+-    pmovzxbw            xm1, [dstq+strideq*1]
+-    paddw               xm0, xm2
+-    paddw               xm1, xm2
+-    packuswb            xm0, xm1
++    lea                  r2, [strideq*3]
++    lea                  r3, [dstq+strideq*4]
++    pmulhrsw            xm2, xm5
++    movq                xm0, [dstq+strideq*0]
++    movhps              xm0, [dstq+strideq*1]
++    movq                xm1, [dstq+strideq*2]
++    movhps              xm1, [dstq+r2]
++    pmulhrsw            xm2, xm5
++    paddw               xm2, [o(pw_16)]
++    psraw               xm2, 5
++    psubw               xm3, xm4, xm2
++    packuswb            xm2, xm2
++    packuswb            xm3, xm3
++    vpbroadcastb        xm2, xm2
++    vpbroadcastb        xm3, xm3
++    movq                xm4, [r3  +strideq*0]
++    movhps              xm4, [r3  +strideq*1]
++    movq                xm5, [r3  +strideq*2]
++    movhps              xm5, [r3  +r2]
++    paddusb             xm0, xm2
++    paddusb             xm1, xm2
++    paddusb             xm4, xm2
++    paddusb             xm5, xm2
++    psubusb             xm0, xm3
++    psubusb             xm1, xm3
++    psubusb             xm4, xm3
++    psubusb             xm5, xm3
+     movq   [dstq+strideq*0], xm0
+     movhps [dstq+strideq*1], xm0
+-    lea                dstq, [dstq+strideq*2]
+-    dec                 r3d
+-    jg .dconly_loop
++    movq   [dstq+strideq*2], xm1
++    movhps [dstq+r2       ], xm1
++    movq   [r3  +strideq*0], xm4
++    movhps [r3  +strideq*1], xm4
++    movq   [r3  +strideq*2], xm5
++    movhps [r3  +r2       ], xm5
+     RET
+ %endif
+ %endmacro
+@@ -463,6 +512,92 @@ INIT_YMM avx2
+ INV_TXFM_8X8_FN dct, dct
+ INV_TXFM_8X8_FN dct, adst
+ 
++cglobal vp9_idct_8x8_sub4, 0, 5, 8, dst, stride, c, eob, tx2
++    movq                xm0, [cq+ 0]                ; u=0: [v0 v1 v2 v3]
++    movq                xm1, [cq+16]                ; u=1: [v0 v1 v2 v3]
++    movq                xm2, [cq+32]                ; u=2: [v0 v1 v2 v3]
++    movq                xm3, [cq+48]                ; u=3: [v0 v1 v2 v3]
++    pxor                xm7, xm7
++    movq            [cq+ 0], xm7
++    movq            [cq+16], xm7
++    movq            [cq+32], xm7
++    movq            [cq+48], xm7
++    ; Duplicate each u-row into both 64-bit halves: [row_u | row_u]
++    punpcklqdq          xm0, xm0
++    punpcklqdq          xm1, xm1
++    punpcklqdq          xm2, xm2
++    punpcklqdq          xm3, xm3
++    ; Pass 1 (u -> x for v=0..3, in[4..7] == 0)
++    vpbroadcastd         m6, [o(pw_11585x2)]
++    pmulhrsw            xm0, xm6
++    pmulhrsw            xm2, [o(pw_15137_6270_x2)]  ; [t3a | t2a]
++    pmulhrsw            xm1, [o(pw_16069_3196_x2)]  ; [t7a | t4a]
++    pmulhrsw            xm3, [o(pw_13623_m9102_x2)] ; [t6a | t5a]
++    psubw               xm4, xm0, xm2               ; [t3 | t2]
++    paddw               xm0, xm2                    ; [t0 | t1]
++    psubw               xm5, xm1, xm3               ; [t6a' | t5a']
++    paddw               xm1, xm3                    ; [t7 | t4]
++    punpckhqdq          xm2, xm5, xm5               ; [t5a' | t5a']
++    punpcklqdq          xm3, xm5, xm5               ; [t6a' | t6a']
++    paddw               xm5, xm3, xm2               ; [t6a'+t5a' | ...]
++    psubw               xm3, xm2                    ; [t6a'-t5a' | ...]
++    punpcklqdq          xm5, xm3                    ; [t6a'+t5a' | t6a'-t5a']
++    pmulhrsw            xm5, xm6                    ; [t6 | t5]
++    punpcklqdq          xm7, xm1, xm5               ; [t7 | t6]
++    punpckhqdq          xm3, xm1, xm5               ; [t4 | t5]
++    paddw               xm2, xm0, xm7               ; [x0 | x1]
++    psubw               xm0, xm7                    ; [x7 | x6]
++    paddw               xm5, xm4, xm3               ; [x3 | x2]
++    psubw               xm4, xm3                    ; [x4 | x5]
++    ; Transpose 8x4 (x=0..7, v=0..3) -> xm5,xm2,xm4,xm0 = v=0..3 [x0..x7]
++    punpcklqdq          xm1, xm2, xm4               ; [x0 | x4]
++    punpckhqdq          xm2, xm4                    ; [x1 | x5]
++    punpckhqdq          xm3, xm5, xm0               ; [x2 | x6]
++    punpcklqdq          xm5, xm0                    ; [x3 | x7]
++    punpcklwd           xm0, xm1, xm2               ; [x0v0 x1v0 x0v1 x1v1 x0v2 x1v2 x0v3 x1v3]
++    punpckhwd           xm1, xm2                    ; [x4v0 x5v0 x4v1 x5v1 x4v2 x5v2 x4v3 x5v3]
++    punpcklwd           xm4, xm3, xm5               ; [x2v0 x3v0 x2v1 x3v1 x2v2 x3v2 x2v3 x3v3]
++    punpckhwd           xm3, xm5                    ; [x6v0 x7v0 x6v1 x7v1 x6v2 x7v2 x6v3 x7v3]
++    punpckldq           xm2, xm0, xm4               ; [v0(x0..3) | v1(x0..3)]
++    punpckhdq           xm0, xm4                    ; [v2(x0..3) | v3(x0..3)]
++    punpckldq           xm4, xm1, xm3               ; [v0(x4..7) | v1(x4..7)]
++    punpckhdq           xm1, xm3                    ; [v2(x4..7) | v3(x4..7)]
++    punpcklqdq          xm5, xm2, xm4               ; v0 [x0..x7]
++    punpckhqdq          xm2, xm4                    ; v1 [x0..x7]
++    punpcklqdq          xm4, xm0, xm1               ; v2 [x0..x7]
++    punpckhqdq          xm0, xm1                    ; v3 [x0..x7]
++    ; Pass 2 (v -> y for all x=0..7 simultaneously in YMM, row-major)
++    vinserti128          m5, m5, xm5, 1             ; [r0 | r0]
++    vinserti128          m2, m2, xm2, 1             ; [r1 | r1]
++    vinserti128          m4, m4, xm4, 1             ; [r2 | r2]
++    vinserti128          m0, m0, xm0, 1             ; [r3 | r3]
++    pmulhrsw             m5, m6                     ; [t0a | t0a]
++    pmulhrsw             m4, [o(pw_15137_6270_ymm)] ; [t3a | t2a]
++    pmulhrsw             m2, [o(pw_16069_3196_ymm)] ; [t7a | t4a]
++    pmulhrsw             m0, [o(pw_13623_m9102_ymm)]; [t6a | t5a]
++    psubw                m1, m5, m4                 ; [t3 | t2]
++    paddw                m5, m4                     ; [t0 | t1]
++    psubw                m3, m2, m0                 ; [t6a' | t5a']
++    paddw                m2, m0                     ; [t7 | t4]
++    vperm2i128           m4, m3, m3, 0x01           ; [t5a' | t6a']
++    paddw                m0, m3, m4                 ; [t6a'+t5a' | ...]
++    psubw                m3, m4                     ; [t6a'-t5a' | ...]
++    vinserti128          m0, m0, xm3, 1             ; [t6a'+t5a' | t6a'-t5a']
++    pmulhrsw             m0, m6                     ; [t6 | t5]
++    vinserti128          m4, m2, xm0, 1             ; [t7 | t6]
++    vperm2i128           m0, m2, m0, 0x31           ; [t4 | t5]
++    paddw                m3, m5, m4                 ; [out0 | out1]
++    psubw                m5, m4                     ; [out7 | out6]
++    paddw                m4, m1, m0                 ; [out3 | out2]
++    psubw                m1, m0                     ; [out4 | out5]
++    vpbroadcastd         m6, [o(pw_1024)]
++    REPX   {pmulhrsw x, m6}, m3, m4, m1, m5
++    lea                  r3, [strideq*3]
++    WRITE_8X4             3, 4, 0, 2, strideq*1, r3, strideq*2
++    lea                dstq, [dstq+strideq*4]
++    WRITE_8X4             1, 5, 0, 2, strideq*1, r3, strideq*2
++    RET
++
+ cglobal vp9_idct_8x8_internal, 0, 5, 8, dst, stride, c, eob, tx2
+     vpermq               m0, [cq+32*0], q3120 ; 0 1
+     vpermq               m3, [cq+32*3], q3120 ; 6 7
+@@ -618,25 +753,35 @@ ALIGN function_align
+ %macro INV_TXFM_16X16_FN 2-3 0 ; type1, type2, eob_offset
+     INV_TXFM_FN          %1, %2, 16x16, %3
+ %ifidn %1_%2, dct_dct
++    vpbroadcastw        xm5, [cq]
+     movd                xm0, [o(pw_11585x2)]
+-    pmulhrsw            xm3, xm0, [cq]
+-    pxor                 m2, m2
+-    pmulhrsw            xm3, xm0
+-    pmulhrsw            xm3, [o(pw_512)]
+-    movd               [cq], xm2
+-    add                 r3d, 7
+-    vpbroadcastw         m3, xm3
++    pxor                xm4, xm4
++    mov           word [cq], 0
++    pmulhrsw            xm5, xm0
++    pmulhrsw            xm5, xm0
++    paddw               xm5, [o(pw_32)]
++    psraw               xm5, 6
++    psubw               xm1, xm4, xm5
++    packuswb            xm5, xm5
++    packuswb            xm1, xm1
++    vpbroadcastb         m5, xm5
++    vpbroadcastb         m1, xm1
++    lea                  r2, [strideq*3]
++    mov                 r3d, 4
+ .dconly_loop:
+-    mova                xm1, [dstq+strideq*0]
+-    vinserti128          m1, [dstq+strideq*1], 1
+-    punpcklbw            m0, m1, m2
+-    punpckhbw            m1, m2
+-    paddw                m0, m3
+-    paddw                m1, m3
+-    packuswb             m0, m1
+-    mova         [dstq+strideq*0], xm0
++    mova                xm0, [dstq+strideq*0]
++    mova                xm2, [dstq+strideq*2]
++    vinserti128          m0, m0, [dstq+strideq*1], 1
++    vinserti128          m2, m2, [dstq+r2       ], 1
++    paddusb              m0, m5
++    paddusb              m2, m5
++    psubusb              m0, m1
++    psubusb              m2, m1
++    mova   [dstq+strideq*0], xm0
++    mova   [dstq+strideq*2], xm2
+     vextracti128 [dstq+strideq*1], m0, 1
+-    lea                dstq, [dstq+strideq*2]
++    vextracti128 [dstq+r2       ], m2, 1
++    lea                dstq, [dstq+strideq*4]
+     dec                 r3d
+     jg .dconly_loop
+     RET
+@@ -1261,34 +1406,150 @@ ALIGN function_align
+     vextracti128    [r2+%7], m%3, 1
+ %endmacro
+ 
++cglobal vp9_idct_32x32_sub2, 0, 5, 8, 64, dst, stride, c, eob, tmp
++    %undef cmp
++    vpbroadcastd         m7, [o(pd_8192)]
++    vpbroadcastd        xm5, [o(pw_11585x2)]
++    movd                xm1, [cq]                   ; [c0 (u0,v0), c1 (u0,v1)]
++    vpbroadcastw        xm0, [cq+64]                ; lane 0: c[32] (u1,v0 -> odd_x)
++    pxor                xm4, xm4
++    movd               [cq], xm4
++    mov         word [cq+64], 0
++    pmulhrsw            xm1, xm5                    ; [e0, v1_const]
++    pshuflw             xm2, xm1, q1111
++    punpcklqdq          xm2, xm2                    ; lane 1: v1_const (-> odd_y)
++    vinserti128          m0, m0, xm2, 1             ; [c32 x8 | v1_const x8]
++    ; Stage 1: (b, a) = (pmulhrsw(x, 16364*2), pmulhrsw(x, 804*2))
++    vbroadcasti128       m2, [o(pw_16364_804_x2)]
++    pmulhrsw             m0, m2                     ; [b,a, b,a, b,a, b,a]
++    ; Stage 2: (d, c)
++    vbroadcasti128       m2, [o(pw_sub2_s2)]
++    pmaddwd              m2, m0, m2
++    paddd                m2, m7
++    psrad                m2, 14
++    packssdw             m2, m2                     ; [d,c, d,c, d,c, d,c]
++    ; Stage 3: (h, g, f, e)
++    punpcklqdq           m3, m0, m2                 ; [b,a, b,a, d,c, d,c]
++    vbroadcasti128       m4, [o(pw_sub2_s3)]
++    pmaddwd              m4, m3, m4
++    paddd                m4, m7
++    psrad                m4, 14
++    packssdw             m4, m4                     ; [h,g, f,e, h,g, f,e]
++    ; Stage 5: (r, p, k, m) and (q, n, j, l)
++    shufps               m0, m3, m4, q1020          ; [b,a, d,c, h,g, f,e]
++    vpbroadcastd         m2, [o(pw_11585_11585)]
++    vpbroadcastd         m3, [o(pw_m11585_11585)]
++    pmaddwd              m2, m0, m2                 ; [r, p, k, m] * 16384
++    pmaddwd              m3, m0, m3                 ; [-q, -n, -j, -l] * 16384
++    pxor                 m4, m4
++    psubd                m3, m4, m3                 ; [q, n, j, l] * 16384
++    paddd                m2, m7
++    paddd                m3, m7
++    psrad                m2, 14
++    psrad                m3, 14
++    packssdw             m2, m3                     ; [r,p,k,m, q,n,j,l]
++    ; Assemble odd[0..15] = [b,d,f,h,k,m,p,r | q,n,l,j,g,e,c,a] in each lane
++    vbroadcasti128       m3, [o(shuf_bdhf_geca)]
++    vbroadcasti128       m4, [o(shuf_kmpr_qnlj)]
++    pshufb               m0, m3                     ; [b,d,f,h | g,e,c,a]
++    pshufb               m2, m4                     ; [k,m,p,r | q,n,l,j]
++    punpcklqdq           m3, m0, m2                 ; [b,d,f,h,k,m,p,r]
++    punpckhqdq           m4, m2, m0                 ; [q,n,l,j,g,e,c,a]
++    vinserti128          m0, m3, xm4, 1             ; odd_x[0..15]
++    vperm2i128           m6, m3, m4, 0x31           ; odd_y[0..15]
++    vbroadcasti128       m2, [o(shuf_rev_w)]
++    pshufb               m3, m0, m2
++    vperm2i128           m3, m3, m3, 0x01           ; odd_x[15..0]
++    pshufb               m7, m6, m2
++    vperm2i128           m7, m7, m7, 0x01           ; odd_y[15..0]
++    ; Store 32 vertical odd_y values (+odd_y[0..15], -odd_y[15..0]) -> [rsp+0..63]
++    pxor                 m4, m4
++    psubw                m7, m4, m7                 ; -odd_y[15..0]
++    mova          [rsp+ 0], m6
++    mova          [rsp+32], m7
++    ; Compute 32 horizontal even_x values and pack into punpcklbw/hbw lane order:
++    ; m6 = [ even_x[0..7] | even_x[16..23] ], m7 = [ even_x[8..15] | even_x[24..31] ]
++    vpbroadcastw         m1, xm1                    ; e0 x16
++    vpbroadcastd         m5, [o(pw_11585x2)]
++    paddw                m0, m1, m0                 ; tmp0[0..15]
++    psubw                m1, m3                     ; tmp0[16..31]
++    pmulhrsw             m0, m5                     ; even_x[0..15]
++    pmulhrsw             m1, m5                     ; even_x[16..31]
++    vperm2i128           m7, m0, m1, 0x31           ; [even_x[8..15] | even_x[24..31]]
++    vinserti128          m6, m0, xm1, 1             ; [even_x[0..7]  | even_x[16..23]]
++    vpbroadcastd         m5, [o(pw_512)]
++    xor                 r3d, r3d
++.sub2_loop:
++    vpbroadcastw         m0, [rsp+r3*2]
++    paddw                m1, m0, m6
++    paddw                m0, m7
++    pmulhrsw             m1, m5
++    pmulhrsw             m0, m5
++    packuswb             m2, m1, m0
++    psubw                m1, m4, m1
++    psubw                m0, m4, m0
++    packuswb             m1, m0
++    paddusb              m2, [dstq]
++    psubusb              m2, m1
++    mova             [dstq], m2
++    vpbroadcastw         m0, [rsp+r3*2+2]
++    paddw                m1, m0, m6
++    paddw                m0, m7
++    pmulhrsw             m1, m5
++    pmulhrsw             m0, m5
++    packuswb             m2, m1, m0
++    psubw                m1, m4, m1
++    psubw                m0, m4, m0
++    packuswb             m1, m0
++    paddusb              m2, [dstq+strideq]
++    psubusb              m2, m1
++    mova     [dstq+strideq], m2
++    lea                dstq, [dstq+strideq*2]
++    add                 r3d, 2
++    cmp                 r3d, 32
++    jl .sub2_loop
++    RET
++
+ cglobal vp9_idct_idct_32x32_add, 4, 4, 0, dst, stride, c, eob
++    %undef cmp
+     lea                  r6, [o_base]
+     sub                eobd, 1
+-    jnz .pass1
++    jnz .check_sub2
++    vpbroadcastw        xm5, [cq]
+     movd                xm0, [o(pw_11585x2)]
+-    pmulhrsw            xm5, xm0, [cq]
+-    pxor                 m4, m4
++    pxor                xm4, xm4
++    mov           word [cq], 0
+     pmulhrsw            xm5, xm0
+-    pmulhrsw            xm5, [o(pw_512)]
+-    movd               [cq], xm4
+-    or                  r3d, 16
+-    vpbroadcastw         m5, xm5
++    pmulhrsw            xm5, xm0
++    paddw               xm5, [o(pw_32)]
++    psraw               xm5, 6
++    psubw               xm1, xm4, xm5
++    packuswb            xm5, xm5
++    packuswb            xm1, xm1
++    vpbroadcastb         m5, xm5
++    vpbroadcastb         m1, xm1
++    lea                  r2, [strideq*3]
++    mov                 r3d, 8
+ .dconly_loop:
+-    mova                 m2, [dstq+strideq*0]
+-    mova                 m3, [dstq+strideq*1]
+-    punpcklbw            m0, m2, m4
+-    punpckhbw            m2, m4
+-    punpcklbw            m1, m3, m4
+-    punpckhbw            m3, m4
+-    REPX      {paddw x, m5}, m0, m2, m1, m3
+-    packuswb             m0, m2
+-    packuswb             m1, m3
++    paddusb              m0, m5, [dstq+strideq*0]
++    paddusb              m2, m5, [dstq+strideq*1]
++    paddusb              m3, m5, [dstq+strideq*2]
++    paddusb              m4, m5, [dstq+r2]
++    psubusb              m0, m1
++    psubusb              m2, m1
++    psubusb              m3, m1
++    psubusb              m4, m1
+     mova   [dstq+strideq*0], m0
+-    mova   [dstq+strideq*1], m1
+-    lea                dstq, [dstq+strideq*2]
++    mova   [dstq+strideq*1], m2
++    mova   [dstq+strideq*2], m3
++    mova   [dstq+r2       ], m4
++    lea                dstq, [dstq+strideq*4]
+     dec                 r3d
+     jg .dconly_loop
+     RET
++.check_sub2:
++    cmp                eobd, 2 ; original eob <= 3: only c[0], c[1], c[32] nonzero
++    jle m(vp9_idct_32x32_sub2)
+ .pass1:
+     PROLOGUE              0, 9, 16, 32*67, dst, stride, c, eob, tmp1, \
+                                            tmp2, base, tmp3, tmp4
+-- 
+2.49.0.windows.1
+

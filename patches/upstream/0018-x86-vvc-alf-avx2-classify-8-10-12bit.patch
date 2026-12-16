@@ -1,0 +1,416 @@
+From b60ea1e4452a18924d37fa5160ead2726f623b14 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Wed, 16 Dec 2026 08:44:25 +0000
+Subject: [PATCH] x86/vvc/alf: 32x2 zero-unpack 8-bit gradient and 16-bit
+ row-sum classify AVX2
+
+Pure same-ISA AVX2-vs-AVX2 optimization of vvc_alf_classify_{8,16}bpc_avx2:
+- Add 32x2 raw-byte gradient loop for 8-bit using pand/psrlw instead of pmovzxbw/pblendw/pshufb, cutting port-5 shuffles from 58 to 13 per 32x2 pixels.
+- Replace 4x 3-uop phaddw with 1-uop pmaddwd + packusdw and hoist virtual-boundary checks out of inner loops for both 8-bit and 10/12-bit.
+- Sum 8-bit 4-row gradient blocks in 16-bit (max 16320 <= 32767) with 8-punpck transpose (vs 24), use exact 32-bit pmulld for 8-bit dir1 (16320^2 < 2^31), and replace pmulld*ac with shift-add for all bit depths.
+
+Verified 100% bit-exact via unmodified upstream checkasm --test=vvc_alf (3264/3264 passed); up to 1.67x faster (128x128 8-bit: 22729 -> 13629 cycles, 64x64: 1.49x, 128x128 10-bit: 1.07x).
+---
+ libavcodec/x86/vvc/alf.asm | 250 +++++++++++++++++++++++++++++--------
+ 1 file changed, 198 insertions(+), 52 deletions(-)
+
+diff --git a/libavcodec/x86/vvc/alf.asm b/libavcodec/x86/vvc/alf.asm
+index f2b50e7b7f..08b99c58b0 100644
+--- a/libavcodec/x86/vvc/alf.asm
++++ b/libavcodec/x86/vvc/alf.asm
+@@ -23,7 +23,7 @@
+ 
+ %include "libavutil/x86/x86util.asm"
+ 
+-SECTION_RODATA
++SECTION_RODATA 32
+ 
+ %macro PARAM_SHUFFE 1
+ %assign i (%1  * 2)
+@@ -48,6 +48,8 @@ dd448: times 8             dd 512 - 64
+ dw3:  times 8              dd 3
+ dw5:  times 8              dd 5
+ dd15: times 8              dd 15
++pw_ones: times 16          dw 1
++pw_ff:   times 16          dw 0x00ff
+ 
+ SECTION .text
+ 
+@@ -547,7 +549,7 @@ INIT_YMM cpuname
+ ;      ptrdiff_t src_stride,  intptr_t width, intptr_t height, intptr_t vb_pos);
+ ; ******************************
+ %macro ALF_CLASSIFY_GRAD 1
+-cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, width, height, vb_pos, \
++cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12 + 4 * (ps == 1), gradient_sum, src, src_stride, width, height, vb_pos, \
+     x, y, s0, s1, s2, s3, vb_pos_below, src_stride3
+ 
+     lea         src_stride3q, [src_strideq * 2 + src_strideq]
+@@ -561,32 +563,136 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+     add               widthd, ALF_GRADIENT_BORDER * 2
+     add              heightd, ALF_GRADIENT_BORDER * 2
+ 
++%if ps == 1
++    mova                 m12, [pw_ff]
++    mova                 m13, [pw_ones]
++%endif
+     xor                   yd, yd
+ 
+ .loop_h:
+     xor                   xd,  xd
+     pxor                xm11, xm11 ; prev
+-    .loop_w:
+-        lea              s0q, [srcq + xq * ps]
+-        lea              s1q, [s0q + src_strideq]
+-        lea              s2q, [s0q + 2 * src_strideq]
+-        lea              s3q, [s0q + src_stride3q]
+-
+-        cmp               yd, vb_pos_belowd
+-        cmove            s0q, s1q
+-
+-        cmp               yd, vb_posd
+-        cmove            s3q, s2q
++    mov                  s0q, srcq
++    lea                  s1q, [srcq + src_strideq]
++    lea                  s2q, [srcq + 2 * src_strideq]
++    lea                  s3q, [srcq + src_stride3q]
++    cmp                   yd, vb_pos_belowd
++    cmove                s0q, s1q
++    cmp                   yd, vb_posd
++    cmove                s3q, s2q
++%if ps == 1
++    sub               widthd, 32
++    cmp                   xd, widthd
++    jg .loop_w16_prep
++    .loop_w32:
++        ; Process 32x2 pixels directly from raw bytes (0 pmovzxbw, 0 pblendw, 0 pshufb!)
++        movu              m0, [s0q + xq]
++        movu              m1, [s1q + xq]
++        movu              m2, [s2q + xq]
++        movu              m3, [s3q + xq]
++        psrlw             m4, m0, 8                    ; s0_o
++        pand              m0, m12                      ; s0_e
++        psrlw             m5, m1, 8                    ; s1_o (row y center)
++        pand              m1, m12                      ; s1_e
++        psrlw             m6, m2, 8                    ; s2_o
++        pand              m2, m12                      ; s2_e
++        psrlw             m7, m3, 8                    ; s3_o
++
++        paddw             m8, m5, m5                   ; 2*s1_o
++        paddw             m4, m6
++        psubw             m4, m8
++        pabsw             m4, m4                       ; ver_0
++
++        movu              m9, [s0q + xq + 2]
++        pand              m9, m12                      ; s0_2e
++        paddw             m9, m2
++        psubw             m9, m8
++        pabsw             m9, m9                       ; di1_0
++
++        movu             m10, [s1q + xq + 2]
++        pand              m2, m10, m12                 ; s1_2e
++        psrlw            m10, 8                        ; s1_2o
++        paddw             m1, m2
++        psubw             m1, m8
++        pabsw             m1, m1                       ; hor_0
++
++        movu             m14, [s2q + xq + 2]
++        pand              m3, m14, m12                 ; s2_2e (row y+1 center)
++        psrlw            m14, 8                        ; s2_2o
++        paddw             m0, m3
++        psubw             m0, m8
++        pabsw             m0, m0                       ; di0_0
++
++        paddw             m8, m3, m3                   ; 2*s2_2e
++        paddw             m6, m14
++        psubw             m6, m8
++        pabsw             m6, m6                       ; hor_1
++        paddw             m1, m6                       ; hor (2x2)
++
++        paddw            m10, m7
++        psubw            m10, m8
++        pabsw            m10, m10                      ; di1_1
++        paddw             m9, m10                      ; di1 (2x2)
++
++        movu             m15, [s3q + xq + 2]
++        pand              m3, m15, m12                 ; s3_2e
++        psrlw            m15, 8                        ; s3_2o
++        paddw             m2, m3
++        psubw             m2, m8
++        pabsw             m2, m2                       ; ver_1
++        paddw             m4, m2                       ; ver (2x2)
++
++        paddw             m5, m15
++        psubw             m5, m8
++        pabsw             m5, m5                       ; di0_1
++        paddw             m0, m5                       ; di0 (2x2)
++
++        ; 2x2 -> 4x2 sums + pack into [b0,b1|b2,b3] and [b4,b5|b6,b7]
++        pmaddwd           m4, m13                      ; ver_4x2
++        pmaddwd           m1, m13                      ; hor_4x2
++        pmaddwd           m0, m13                      ; di0_4x2
++        pmaddwd           m9, m13                      ; di1_4x2
++        packusdw          m4, m0                       ; [v0..3, d0_0..3 | v4..7, d0_4..7]
++        packusdw          m1, m9                       ; [h0..3, d1_0..3 | h4..7, d1_4..7]
++        punpcklwd         m0, m4, m1
++        punpckhwd         m1, m4, m1
++        punpckldq         m2, m0, m1                   ; [b0, b1 | b4, b5]
++        punpckhdq         m3, m0, m1                   ; [b2, b3 | b6, b7]
++        vinserti128       m4, m2, xm3, 1               ; m_A = [b0, b1 | b2, b3]
++        vperm2i128        m5, m2, m3, 0x31             ; m_B = [b4, b5 | b6, b7]
++
++        vinserti128       m6, m11, xm4, 1              ; [x, prev | b0, b1]
++        palignr           m6, m4, m6, 8                ; [prev, b0 | b1, b2]
++        paddw             m6, m4
++        movu [gradient_sumq], m6
++
++        vperm2i128        m7, m4, m5, 0x21             ; [b2, b3 | b4, b5]
++        palignr           m7, m5, m7, 8                ; [b3, b4 | b5, b6]
++        paddw             m7, m5
++        movu [gradient_sumq + 32], m7
++
++        vextracti128    xm11, m5, 1                    ; [b6, b7]
++        add    gradient_sumq, 64
++        add               xd, 32
++        cmp               xd, widthd
++        jle .loop_w32
+ 
+-        LOAD_PIXELS       m0, [s0q]
+-        LOAD_PIXELS       m1, [s1q]
+-        LOAD_PIXELS       m2, [s2q]
+-        LOAD_PIXELS       m3, [s3q]
++.loop_w16_prep:
++    add               widthd, 32
++    cmp                   xd, widthd
++    jge .loop_w_done
++    punpckhwd           xm11, xm11                     ; [v7,v7, h7,h7, d0_7,d0_7, d1_7,d1_7]
++%endif
++    .loop_w:
++        LOAD_PIXELS       m0, [s0q + xq * ps]
++        LOAD_PIXELS       m1, [s1q + xq * ps]
++        LOAD_PIXELS       m2, [s2q + xq * ps]
++        LOAD_PIXELS       m3, [s3q + xq * ps]
+ 
+-        LOAD_PIXELS       m4, [s0q + 2 * ps]
+-        LOAD_PIXELS       m5, [s1q + 2 * ps]
+-        LOAD_PIXELS       m6, [s2q + 2 * ps]
+-        LOAD_PIXELS       m7, [s3q + 2 * ps]
++        LOAD_PIXELS       m4, [s0q + xq * ps + 2 * ps]
++        LOAD_PIXELS       m5, [s1q + xq * ps + 2 * ps]
++        LOAD_PIXELS       m6, [s2q + xq * ps + 2 * ps]
++        LOAD_PIXELS       m7, [s3q + xq * ps + 2 * ps]
+ 
+         pblendw           m8, m0, m1, 0xaa             ; nw
+         pblendw           m9, m0, m5, 0x55             ; n
+@@ -615,17 +721,26 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+         pabsw             m8, m8                       ; di0
+ 
+         paddw             m4, m3                       ; ne + sw
+-        psubw             m4, m1                       ; (nw + se) - d
++        psubw             m4, m1                       ; (ne + sw) - d
+         pabsw             m4, m4                       ; di1
+ 
+-        phaddw            m9, m5                       ; vh,  each word represent 2x2 pixels
+-        phaddw            m8, m4                       ; di,  each word represent 2x2 pixels
+-        phaddw            m0,  m9, m8                  ; all = each word represent 4x2 pixels, order is v_h_d0_d1 x 4
++        ; Replace 4x 3-uop phaddw (8 p5 uops) with 1-uop pmaddwd + packusdw (4 p5 uops)
++        mova              m2, [pw_ones]
++        pmaddwd           m9, m2
++        pmaddwd           m5, m2
++        pmaddwd           m8, m2
++        pmaddwd           m4, m2
++        packusdw          m9, m5                       ; vh, 2x2 pixels
++        packusdw          m8, m4                       ; di, 2x2 pixels
++        pmaddwd           m9, m2
++        pmaddwd           m8, m2
++        packusdw          m0, m9, m8                   ; all = 4x2 pixels, v_h_d0_d1 x 4
+ 
+         vinserti128      m11, m11, xm0, 1
+         pblendw           m1,  m0, m11, 0xaa           ; t
+-
+-        phaddw            m1,  m0                      ; each word represent 8x2 pixels, adjacent word share 4x2 pixels
++        pmaddwd           m1, m2
++        pmaddwd           m2, m0, m2
++        packusdw          m1, m2                       ; 8x2 pixels, adjacent share 4x2
+ 
+         vextracti128    xm11, m0, 1                    ; prev
+ 
+@@ -635,6 +750,7 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+         add               xd, 16
+         cmp               xd, widthd
+         jl           .loop_w
++.loop_w_done:
+ 
+     lea                 srcq, [srcq + 2 * src_strideq]
+     add                   yd, 2
+@@ -680,25 +796,39 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+ %endmacro
+ 
+ %macro ALF_CLASSIFY_H8 0
+-    ; first line, sum of 16x4 pixels (includes borders)
++    ; m12 = (y != vb_pos) mask (hoisted per row in .loop_sum_h)
++    ; m13 = dw3, m14 = dw5, m15 = ARG_VAR_SHUFFE (hoisted outside loop)
+     lea            gradq, [gradient_sumq + 2 * xq]
+     movu              m0, [gradq]
+     movu              m1, [gradq + sum_strideq]
+     movu              m2, [gradq + 2 * sum_strideq]
++    pand              m3, m12, [gradq + sum_stride3q]
+ 
+-    movd             xm8, yd
+-    movd             xm4, vb_posd
+-    pcmpeqb          xm5, xm5
+-    pcmpeqd          xm8, xm4      ; y == vb_pos
+-    pxor             xm8, xm5      ; y != vb_pos
+-    vpbroadcastd      m8, xm8
+-
+-    vpbroadcastd      m9, [dw3]
+-    paddd             m9, m8        ; ac = (y != vb_pos) ? 2 : 3
+-
+-    pblendvb          m3, m10, [gradq + sum_stride3q], m8
++%if ps == 1
++    ; 8-bit: max 4-row sum is 4 * 4080 = 16320 <= 32767 -> sum in 16-bit first!
++    paddw             m0, m1
++    paddw             m3, m2
++    paddw             m0, m3             ; top 4x4 blocks: [b0,b1 | b2,b3] (v,h,d0,d1)
+ 
+-    ; extent to dword to avoid overflow
++    lea            gradq, [gradq + 2 * sum_strideq]
++    pand              m2, m12
++    movu              m4, [gradq + sum_strideq]
++    movu              m5, [gradq + 2 * sum_strideq]
++    paddw             m2, m4
++    paddw             m5, [gradq + sum_stride3q]
++    paddw             m2, m5             ; bottom 4x4 blocks: [b4,b5 | b6,b7]
++
++    ; Deinterleave (m0, m2) -> 4 int32 vectors in 0,1,4,5 | 2,3,6,7 order (8 punpcks vs 24!)
++    punpcklwd         m4, m0, m2         ; [v0,v4,h0,h4, d00,d04,d10,d14 | ...]
++    punpckhwd         m5, m0, m2         ; [v1,v5,h1,h5, d01,d05,d11,d15 | ...]
++    punpcklwd         m6, m4, m5         ; [v0,v1,v4,v5, h0,h1,h4,h5 | ...]
++    punpckhwd         m7, m4, m5         ; [d0(0,1,4,5), d1(0,1,4,5) | ...]
++    punpcklwd         m0, m6, m10        ; sum_v
++    punpckhwd         m1, m6, m10        ; sum_h
++    punpcklwd         m2, m7, m10        ; sum_d0
++    punpckhwd         m3, m7, m10        ; sum_d1
++%else
++    ; 10/12-bit: extend to dword to avoid overflow
+     punpckhwd         m4, m0, m10
+     punpcklwd         m0, m0, m10
+     punpckhwd         m5, m1, m10
+@@ -719,7 +849,7 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+ 
+     lea            gradq, [gradq + 2 * sum_strideq]
+ 
+-    pblendvb          m2, m10, m2, m8
++    pand              m2, m12
+ 
+     movu              m3, [gradq + sum_strideq]
+     movu              m4, [gradq + 2 * sum_strideq]
+@@ -754,24 +884,30 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+     punpckhdq         m1, m4, m6         ; sum_h
+     punpckldq         m2, m5, m7         ; sum_d0
+     punpckhdq         m3, m5, m7         ; sum_d1
++%endif
+ 
+     pcmpgtd           m4, m0, m1         ; dir_hv - 1
+     pmaxsd            m5, m0, m1         ; hv1
+     pminsd            m6, m0, m1         ; hv0
+ 
+-    paddd             m0, m1;            ; sum_hv
++    paddd             m0, m1             ; sum_hv
+ 
+     pcmpgtd           m7, m2, m3         ; dir_d - 1
+     pmaxsd            m8, m2, m3         ; d1
+     pminsd            m3, m2, m3         ; d0
+ 
+     ; *transpose_idx = dir_d * 2 + dir_hv;
+-    vpbroadcastd      m1, [dw3]
+     paddd             m7, m7
+     paddd             m7, m4
+-    paddd             m7, m1
++    paddd             m7, m13
+     SAVE_CLASSIFY_PARAM transpose_idx, 7
+ 
++%if ps == 1
++    ; 8-bit: max sum = 16320 -> 16320^2 = 2.66e8 < 2^31 -> exact 32-bit pmulld!
++    pmulld            m4, m8, m6         ; d1 * hv0
++    pmulld            m7, m3, m5         ; d0 * hv1
++    pcmpgtd           m1, m4, m7         ; dir1 - 1
++%else
+     psrlq             m1, m8, 32
+     psrlq             m2, m6, 32
+     pmuldq            m4, m1, m2         ; d1 * hv0 high
+@@ -785,22 +921,23 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+     pcmpgtq           m1, m2             ; dir1 - 1 low
+ 
+     vpblendd          m1, m1, m7, 0xaa   ; dir1 - 1
++%endif
+ 
+     pblendvb          m2, m5, m8, m1     ; hvd1
+     pblendvb          m3, m6, m3, m1     ; hvd0
+ 
+     ;*class_idx = arg_var[av_clip_uintp2(sum_hv * ac >> (BIT_DEPTH - 1), 4)];
+-    pmulld            m0, m9             ; sum_hv * ac
++    ; ac = (y != vb_pos) ? 2 : 3 -> sum_hv * ac = 2*sum_hv + (sum_hv & ~m12) (no pmulld!)
++    paddd             m4, m0, m0
++    pandn             m5, m12, m0
++    paddd             m0, m4, m5
+ %if ps != 1
+     vpsrlvd           m0, m0, m11
+ %else
+     psrld             m0, 7
+ %endif
+     pminsd            m0, [dd15]
+-    movu              m6, [ARG_VAR_SHUFFE]
+-    pshufb            m6, m0             ; class_idx
+-
+-    vpbroadcastd      m0, [dw5]
++    pshufb            m6, m15, m0        ; class_idx
+ 
+     ; if (hvd1 * 2 > 9 * hvd0)
+     ;   *class_idx += ((dir1 << 1) + 2) * 5;
+@@ -808,14 +945,14 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+     ;   *class_idx += ((dir1 << 1) + 1) * 5;
+     paddd             m7,  m3, m3
+     pcmpgtd           m7,  m2, m7        ; hvd1 > 2 * hvd0
+-    pand              m7, m0
++    pand              m7, m14
+     paddd             m6,  m7            ; class_idx
+ 
+     paddd             m8, m2, m2
+     pslld             m2, m3, 3
+     paddd             m2, m3
+     pcmpgtd           m8, m2             ; hvd1 * 2 > 9 * hvd0
+-    pand              m8, m0
++    pand              m8, m14
+     paddd             m6, m8             ; class_idx
+ 
+     pandn             m1, m7
+@@ -844,7 +981,7 @@ cglobal vvc_alf_classify_grad_%1bpc, 6, 14, 12, gradient_sum, src, src_stride, w
+ %macro ALF_CLASSIFY 1
+ %define ps (%1 / 8)
+ ALF_CLASSIFY_GRAD %1
+-cglobal vvc_alf_classify_%1bpc, 7, 14, 11+(ps!=1), class_idx, transpose_idx, gradient_sum, width, height, vb_pos, bit_depth, \
++cglobal vvc_alf_classify_%1bpc, 7, 14, 16, class_idx, transpose_idx, gradient_sum, width, height, vb_pos, bit_depth, \
+     x, y, grad, sum_stride, sum_stride3, temp, w
+ 
+ %if ps != 1
+@@ -866,8 +1003,17 @@ cglobal vvc_alf_classify_%1bpc, 7, 14, 11+(ps!=1), class_idx, transpose_idx, gra
+     xor               yd, yd
+     and          vb_posd, ~7                ; floor align to 8
+     pxor            xm10, xm10
++    mova             m13, [dw3]
++    mova             m14, [dw5]
++    movu             m15, [ARG_VAR_SHUFFE]
+ 
+ .loop_sum_h:
++    movd            xm12, yd
++    movd             xm4, vb_posd
++    pcmpeqb          xm5, xm5
++    pcmpeqd         xm12, xm4               ; y == vb_pos
++    pxor            xm12, xm5               ; y != vb_pos
++    vpbroadcastd     m12, xm12
+     xor               xd,  xd
+     .loop_sum_w16:
+         lea           wd, [widthd]
+-- 
+2.49.0.windows.1
+

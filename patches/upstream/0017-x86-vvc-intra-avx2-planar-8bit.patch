@@ -1,0 +1,230 @@
+From 8b85937a6d42493d91dc7048e5322b312ea490ff Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Wed, 16 Dec 2026 08:44:25 +0000
+Subject: [PATCH] x86/vvc/intra: hoist planar shifts, fold B_const, and use
+ pmulhrsw in AVX2 planar
+
+Pure same-ISA AVX2-vs-AVX2 optimization of ff_vvc_pred_planar_w{4,8,16,32,64}_8_avx2:
+- Hoist <<sa, <<sb, and ((x+1)*top[w]<<sb) into PLANAR_INIT and pre-shift desc=(w-1-x)<<sb once before the row loop.
+- Replace paddw + 2-uop XMM-count psrlw with single 1-uop pmulhrsw by 1<<(14-sc) (exact for max numerator 32640 <= 32767), reducing inner-loop row compute from 10 uops (3 port-5 shifts) to 3 uops (0 shifts).
+- Unroll w<=16 by 2 rows to halve packuswb/vpermq and branch overhead (with h==1 ISP path).
+
+Verified 100% bit-exact via unmodified upstream checkasm --test=vvc_pred (35/35 passed); up to 1.89x faster (64x64: 1261.9 -> 666.4 cycles, 32x32: 1.71x, 16x16: 1.39x).
+---
+ libavcodec/x86/vvc/intra.asm | 152 +++++++++++++++++++++--------------
+ 1 file changed, 90 insertions(+), 62 deletions(-)
+
+diff --git a/libavcodec/x86/vvc/intra.asm b/libavcodec/x86/vvc/intra.asm
+index 6968b34e49..7da1a0c3b1 100644
+--- a/libavcodec/x86/vvc/intra.asm
++++ b/libavcodec/x86/vvc/intra.asm
+@@ -37,6 +37,8 @@ pw_asc:  dw  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16
+          dw 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48
+          dw 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+ 
++pw_hrsw_scale: dw 16384, 8192, 4096, 2048, 1024, 512, 256, 128
++
+ cextern pw_255
+ 
+ SECTION .text
+@@ -51,89 +53,117 @@ SECTION .text
+ ;   A = (h-1-y)*top[x] + (y+1)*left[h]
+ ;   B = (w-1-x)*left[y] + (x+1)*top[w]
+ ;
+-; Factoring 2^min(logw,logh) out of the numerator gives
+-;   pred = ((A << sa) + (B << sb) + max(w,h)) >> (sc + 1)
+-; with sc = max(logw,logh), sa = logw - min, sb = logh - min, so one shift is
+-; always zero. (A << sa) and (B << sb) are each at most 255*max(w,h), so the
+-; numerator peaks at 511*max(w,h) = 32704 and the kernel stays in words. A is
+-; linear in y with the loop-invariant step left[h] - top[x], so it is carried
+-; as a running accumulator and a row costs one pmullw for B plus three shifts.
+-
+-; Set up the running accumulator A(0) and its per-row step for the columns
+-; starting at %4. Clobbers m6 and m7.
+-; %1 = accumulator, %2 = step, %3 = (x+1)*top[w], %4 = first column, %5 = width
+-%macro PLANAR_INIT 5
+-    vpbroadcastb    %3, [topq + %5]
+-    pand            %3, m5                      ; top[w]
+-    pmullw          %3, [pw_asc + (%4) * 2]     ; (x+1)*top[w]
++; Factoring 2^min(logw,logh) out of the numerator and hoisting sa, sb, and the
++; constant (x+1)*top[w]<<sb into the running accumulator:
++;   acc(0)   = (((h-1)*top[x] + left[h]) << sa) + (((x+1)*top[w]) << sb)
++;   step     = (left[h] - top[x]) << sa
++;   desc     = (w - 1 - x) << sb
++;   pred(y)  = pmulhrsw(acc(y) + left[y] * desc, 1 << (14 - sc))
++; All intermediates fit in signed 16-bit (max sum = 510 * 64 = 32640 <= 32767),
++; eliminating all 3 variable XMM shifts and the rounding add from the inner loop.
++
++; %1 = acc(0), %2 = step<<sa, %3 = desc<<sb, %4 = first col, %5 = width,
++; %6 = xm_sa, %7 = xm_sb. Clobbers m6, m7.
++%macro PLANAR_INIT 7
++    vpbroadcastb    m6, [topq + %5]
++    pand            m6, m5                      ; top[w]
++    pmullw          m6, [pw_asc + (%4) * 2]     ; (x+1)*top[w]
++    psllw           m6, %7                      ; ((x+1)*top[w]) << sb
++
+     vpbroadcastb    %1, [leftq + hq]
+     pand            %1, m5                      ; left[h]
+     pmovzxbw        m7, [topq + %4]             ; top[x]
+-    psubw           %2, %1, m7                  ; step = left[h] - top[x]
++    psubw           %2, %1, m7                  ; left[h] - top[x]
++    psllw           %2, %6                      ; step << sa
++
+     lea           tmpd, [hq - 1]
+-    movd           xm6, tmpd
+-    vpbroadcastw    m6, xm6
+-    pmullw          m6, m7
+-    paddw           %1, m6                      ; A(0)
+-%endmacro
++    movd           xm3, tmpd
++    vpbroadcastw    m3, xm3
++    pmullw          m7, m3                      ; (h-1)*top[x]
++    paddw           %1, m7                      ; A(0)
++    psllw           %1, %6                      ; A(0) << sa
++    paddw           %1, m6                      ; acc(0) = (A(0)<<sa) + ((x+1)*top[w]<<sb)
+ 
+-; One row of one group: %1 = A, %2 = (x+1)*top[w], %3 = left[y] (preserved),
+-; %4 = first column, %5 = width, %6 = output
+-%macro PLANAR_ROW 6
+-    pmullw          m6, %3, [pw_desc + (64 - %5 + %4) * 2]
+-    paddw           m6, %2                      ; B
+-    psllw           m6, xm9                     ; B << sb
+-    psllw           %6, %1, xm8                 ; A << sa
+-    paddw           %6, m6
+-    paddw           %6, m4
+-    psrlw           %6, xm10
++    movu            %3, [pw_desc + (64 - %5 + %4) * 2]
++    psllw           %3, %7                      ; (w - 1 - x) << sb
+ %endmacro
+ 
+-; One group of mmsize/2 columns, for widths of at most that.
+-; %1 = width, %2 = first column
+-%macro PLANAR_GROUP 2
+-    PLANAR_INIT     m0, m1, m2, %2, %1
++; 2-row unrolled group for widths <= 16 (w = 4, 8, 16), with h == 1 ISP path.
++%macro PLANAR_GROUP 2 ; width, first_col
++    PLANAR_INIT     m0, m1, m2, %2, %1, xm8, xm9
+     lea           srcq, [baseq + %2]
+     xor             yd, yd
++    cmp             hd, 1
++    je %%row1
+ %%loop:
+     vpbroadcastb    m3, [leftq + yq]
+-    pand            m3, m5                      ; left[y]
+-    PLANAR_ROW      m0, m2, m3, %2, %1, m7
+-    packuswb        m7, m7
++    vpbroadcastb    m6, [leftq + yq + 1]
++    pand            m3, m5
++    pand            m6, m5
++    pmullw          m7, m3, m2
++    paddw           m7, m0
++    paddw           m0, m1
++    pmulhrsw        m7, m4
++    pmullw          m6, m2
++    paddw           m6, m0
++    paddw           m0, m1
++    pmulhrsw        m6, m4
++    packuswb        m7, m6
+ %if %1 == 4
+-    movd        [srcq], xm7
++    movd          [srcq], xm7
++    pextrd [srcq+strideq], xm7, 2
+ %elif %1 == 8
+-    movq        [srcq], xm7
++    movq          [srcq], xm7
++    movhps [srcq+strideq], xm7
+ %else
+     vpermq          m7, m7, q3120
+-    movu        [srcq], xm7
++    movu          [srcq], xm7
++    vextracti128 [srcq+strideq], m7, 1
+ %endif
+-    add           srcq, strideq
+-    paddw           m0, m1
+-    inc             yd
++    lea           srcq, [srcq + strideq * 2]
++    add             yd, 2
+     cmp             yd, hd
+     jl %%loop
++    jmp %%done
++%%row1:
++    vpbroadcastb    m3, [leftq]
++    pand            m3, m5
++    pmullw          m7, m3, m2
++    paddw           m7, m0
++    pmulhrsw        m7, m4
++    packuswb        m7, m7
++%if %1 == 4
++    movd          [srcq], xm7
++%elif %1 == 8
++    movq          [srcq], xm7
++%else
++    vpermq          m7, m7, q3120
++    movu          [srcq], xm7
++%endif
++%%done:
+ %endmacro
+ 
+-; Two adjacent groups of 16 columns per pass, so that the left[y] broadcast
+-; is shared and a row is written with a single 32 byte store.
+-; %1 = width, %2 = first column
+-%macro PLANAR_GROUP2 2
+-    PLANAR_INIT     m0,  m1,  m2,  %2,      %1
+-    PLANAR_INIT     m11, m12, m13, %2 + 16, %1
++; Two adjacent groups of 16 columns (32 cols/pass) for w = 32, 64.
++%macro PLANAR_GROUP2 2 ; width, first_col
++    PLANAR_INIT     m0,  m1,  m2,  %2,      %1, xm8, xm9
++    PLANAR_INIT     m10, m11, m12, %2 + 16, %1, xm8, xm9
+     lea           srcq, [baseq + %2]
+     xor             yd, yd
+ %%loop:
+     vpbroadcastb    m3, [leftq + yq]
+-    pand            m3, m5                      ; left[y]
+-    PLANAR_ROW      m0,  m2,  m3, %2,      %1, m7
+-    PLANAR_ROW      m11, m13, m3, %2 + 16, %1, m14
+-    packuswb        m7, m14
++    pand            m3, m5
++    pmullw          m7, m3, m2
++    pmullw          m6, m3, m12
++    paddw           m7, m0
++    paddw           m6, m10
++    pmulhrsw        m7, m4
++    pmulhrsw        m6, m4
++    packuswb        m7, m6
+     vpermq          m7, m7, q3120
+     movu        [srcq], m7
+-    add           srcq, strideq
+     paddw           m0, m1
+-    paddw          m11, m12
++    paddw          m10, m11
++    add           srcq, strideq
+     inc             yd
+     cmp             yd, hd
+     jl %%loop
+@@ -141,7 +171,7 @@ SECTION .text
+ 
+ ; %1 = width, %2 = log2(width)
+ %macro PRED_PLANAR 2
+-cglobal vvc_pred_planar_w%1_8, 6, 11, 11 + 4 * (%1 > 16), src, top, left, w, h, stride, base, y, tmp, sha, shb
++cglobal vvc_pred_planar_w%1_8, 6, 11, 10 + 3 * (%1 > 16), src, top, left, w, h, stride, base, y, tmp, sha, shb
+     movsxdifnidn    hq, hd
+     bsr           tmpd, hd                      ; logh
+     mov          shad, %2
+@@ -158,11 +188,9 @@ cglobal vvc_pred_planar_w%1_8, 6, 11, 11 + 4 * (%1 > 16), src, top, left, w, h,
+     mov           tmpd, %1
+     cmp           tmpd, hd
+     cmovl         tmpd, hd                      ; max(w,h) = 1 << sc
+-    movd           xm4, tmpd
+-    vpbroadcastw    m4, xm4
+-    bsr           tmpd, tmpd
+-    inc           tmpd
+-    movd          xm10, tmpd                    ; sc + 1
++    bsr           tmpd, tmpd                    ; sc
++    lea          baseq, [pw_hrsw_scale]
++    vpbroadcastw    m4, [baseq + tmpq * 2]      ; 1 << (14 - sc)
+     mova            m5, [pw_255]
+     mov          baseq, srcq
+ %if %1 <= 16
+-- 
+2.49.0.windows.1
+

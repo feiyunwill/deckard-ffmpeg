@@ -1,0 +1,518 @@
+From a0e1e6e621eea815da20a2cd7d37b024124d4f03 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Wed, 16 Dec 2026 08:54:00 +0000
+Subject: [PATCH] x86/vf_gblur: 8-strip 0-ULP verti_slice and zero-spill
+ prefix-scan horiz_slice
+
+Pure same-ISA AVX2/AVX-512 optimization over Intel's vf_gblur assembly:
+- verti_slice (AVX2 & AVX-512): interleave 8 independent column strips (64 floats AVX2 / 128 floats AVX-512) to completely hide the 8-cycle mulps+addps loop-carried latency chain with 0-ULP IEEE-754 bit-exactness (5.40x on AVX2: 136118 -> 25230 cycles; 2.85x on AVX-512: 70026 -> 24597 cycles; pure AVX2 beats upstream AVX-512 by 2.78x).
+- horiz_slice (AVX2): replace 28-shuffle TRANSPOSE_8X8_AVX2 with optimal 24-shuffle transpose, eliminate inner-loop PUSH_MM/POP_MM stack spills by holding y_prev live in m1, use lea stride tree for gather/scatter, and replace 8-step serial recurrence with 4+4 parallel prefix scan (1.25x: 90527 -> 72349 cycles).
+
+Verified via unmodified upstream checkasm --test=vf_gblur (8/8 passed across SSE/SSE4.1/AVX2/AVX-512).
+---
+ libavfilter/x86/vf_gblur.asm | 423 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 400 insertions(+), 23 deletions(-)
+
+diff --git a/libavfilter/x86/vf_gblur.asm b/libavfilter/x86/vf_gblur.asm
+index 16e802e002..a5964c93e9 100644
+--- a/libavfilter/x86/vf_gblur.asm
++++ b/libavfilter/x86/vf_gblur.asm
+@@ -338,23 +338,37 @@ SECTION .text
+     vunpckhpd     m%6, m%3, m%4
+ %endmacro
+ 
+-; Transpose 8x8 AVX2
+-; Limit the number ym# register to 16 for compatibility
+-; Used up registers instead of using stack memory
++; Transpose 8x8 AVX2 (optimal 24-shuffle: 16 in-lane + 8 cross-lane, zero spills)
+ ; Input:  m2-m9
+ ; Output: m12, m14, m13, m15, m8, m10, m9, m11
+ %macro TRANSPOSE_8X8_AVX2 0
+-    INSERT_UNPACK 2, 3, 6, 7, 10, 11, 12, 13
+-    INSERT_UNPACK 4, 5, 8, 9, 10, 11, 14, 15
+-
+-    SHUFFLE 12, 14, 10, 11
+-    SHUFFLE 13, 15, 10, 11
+-
+-    EXTRACT_INSERT_UNPACK 4, 5, 8, 9, 10, 11
+-    EXTRACT_INSERT_UNPACK 2, 3, 6, 7,  8, 9
+-
+-    SHUFFLE 8, 10, 6, 7
+-    SHUFFLE 9, 11, 6, 7
++    vunpcklps    m10, m2,  m3
++    vunpckhps    m11, m2,  m3
++    vunpcklps    m12, m4,  m5
++    vunpckhps    m13, m4,  m5
++    vunpcklps    m14, m6,  m7
++    vunpckhps    m15, m6,  m7
++    vunpcklps     m2, m8,  m9
++    vunpckhps     m3, m8,  m9
++
++    vshufps       m4, m10, m12, 0x44
++    vshufps       m5, m10, m12, 0xEE
++    vshufps       m6, m11, m13, 0x44
++    vshufps       m7, m11, m13, 0xEE
++    vshufps       m8, m14,  m2, 0x44
++    vshufps       m9, m14,  m2, 0xEE
++    vshufps      m10, m15,  m3, 0x44
++    vshufps      m11, m15,  m3, 0xEE
++
++    vperm2f128   m12, m4,  m8,  0x20
++    vperm2f128    m8, m4,  m8,  0x31
++    vperm2f128   m14, m5,  m9,  0x20
++    vperm2f128    m2, m5,  m9,  0x31
++    vperm2f128   m13, m6,  m10, 0x20
++    vperm2f128    m9, m6,  m10, 0x31
++    vperm2f128   m15, m7,  m11, 0x20
++    vperm2f128   m11, m7,  m11, 0x31
++    mova         m10, m2
+ %endmacro
+ 
+ %macro TRANSPOSE 0
+@@ -383,6 +397,139 @@ SECTION .text
+     %endif
+ %endmacro
+ 
++; 8-column parallel 4+4 prefix scan for AVX2 horiz_slice forward pass.
++; Input: c0..c7 = m12, m14, m13, m15, m8, m10, m9, m11; m0 = nu; m1 = y_prev;
++; [rsp+0] = nu^2, [rsp+32] = nu^3, [rsp+64] = nu^4. Scratch: m2..m7.
++; Output: stores 8 columns to [localbufq + 0..224], updates m1 = new y_prev.
++%macro WRITE_LOCAL_BUFFER_AVX2_SCAN 0
++    ; Level 1 (stride 1, independent of y_prev)
++    mulps m2, m12, m0
++    mulps m3, m13, m0
++    mulps m4,  m8, m0
++    mulps m5,  m9, m0
++    addps m14, m2
++    addps m15, m3
++    addps m10, m4
++    addps m11, m5
++    ; Level 2 (stride 2, independent of y_prev)
++    mova  m6, [rsp + 0]
++    mulps m2, m14, m0
++    mulps m3, m14, m6
++    mulps m4, m10, m0
++    mulps m5, m10, m6
++    addps m13, m2
++    addps m15, m3
++    addps  m9, m4
++    addps m11, m5
++    ; Propagate y_prev (m1) across cols 0..3
++    mulps m2, m1, m0
++    mulps m3, m1, m6
++    mulps m4, m1, [rsp + 32]
++    mulps m5, m1, [rsp + 64]
++    addps m12, m2
++    addps m14, m3
++    addps m13, m4
++    addps m15, m5
++    movu [localbufq +   0], m12
++    movu [localbufq +  32], m14
++    movu [localbufq +  64], m13
++    movu [localbufq +  96], m15
++    ; Propagate y3 (m15) across cols 4..7
++    mulps m2, m15, m0
++    mulps m3, m15, m6
++    mulps m4, m15, [rsp + 32]
++    mulps m5, m15, [rsp + 64]
++    addps  m8, m2
++    addps m10, m3
++    addps  m9, m4
++    addps m11, m5
++    movu [localbufq + 128],  m8
++    movu [localbufq + 160], m10
++    movu [localbufq + 192],  m9
++    movu [localbufq + 224], m11
++    mova  m1, m11
++%endmacro
++
++; 8-column parallel 4+4 prefix scan for AVX2 horiz_slice backward pass.
++; Loads [localbufq + 0..224] -> outputs m2..m9 in col order 0..7 for TRANSPOSE_8X8_AVX2
++; and updates m1 = m2 (next y_prev). Scratch: m10..m15.
++%macro READ_LOCAL_BUFFER_AVX2_SCAN 0
++    movu  m9, [localbufq + 224] ; c0 (rightmost)
++    movu  m8, [localbufq + 192] ; c1
++    movu  m7, [localbufq + 160] ; c2
++    movu  m6, [localbufq + 128] ; c3
++    movu  m5, [localbufq +  96] ; c4
++    movu  m4, [localbufq +  64] ; c5
++    movu  m3, [localbufq +  32] ; c6
++    movu  m2, [localbufq +   0] ; c7 (leftmost)
++    ; Level 1
++    mulps m10, m9, m0
++    mulps m11, m7, m0
++    mulps m12, m5, m0
++    mulps m13, m3, m0
++    addps m8, m10
++    addps m6, m11
++    addps m4, m12
++    addps m2, m13
++    ; Level 2
++    mova  m14, [rsp + 0]
++    mulps m10, m8, m0
++    mulps m11, m8, m14
++    mulps m12, m4, m0
++    mulps m13, m4, m14
++    addps m7, m10
++    addps m6, m11
++    addps m3, m12
++    addps m2, m13
++    ; Propagate y_prev (m1) across c0..c3 (m9..m6)
++    mulps m10, m1, m0
++    mulps m11, m1, m14
++    mulps m12, m1, [rsp + 32]
++    mulps m13, m1, [rsp + 64]
++    addps m9, m10
++    addps m8, m11
++    addps m7, m12
++    addps m6, m13
++    ; Propagate y3 (m6) across c4..c7 (m5..m2)
++    mulps m10, m6, m0
++    mulps m11, m6, m14
++    mulps m12, m6, [rsp + 32]
++    mulps m13, m6, [rsp + 64]
++    addps m5, m10
++    addps m4, m11
++    addps m3, m12
++    addps m2, m13
++    mova  m1, m2
++%endmacro
++
++%macro GATHERPS_AVX2_8 0
++    lea strideq, [widthq * 4]
++    lea remainq, [strideq * 3]
++    lea maskq,   [ptrq + strideq * 4]
++    movu m2, [ptrq]
++    movu m3, [ptrq + strideq]
++    movu m4, [ptrq + strideq * 2]
++    movu m5, [ptrq + remainq]
++    movu m6, [maskq]
++    movu m7, [maskq + strideq]
++    movu m8, [maskq + strideq * 2]
++    movu m9, [maskq + remainq]
++%endmacro
++
++%macro SCATTERPS_AVX2_8 0
++    lea strideq, [widthq * 4]
++    lea remainq, [strideq * 3]
++    lea maskq,   [ptrq + strideq * 4]
++    movu [ptrq],               m12
++    movu [ptrq + strideq],     m14
++    movu [ptrq + strideq * 2], m13
++    movu [ptrq + remainq],     m15
++    movu [maskq],              m8
++    movu [maskq + strideq],    m10
++    movu [maskq + strideq * 2],m9
++    movu [maskq + remainq],    m11
++%endmacro
++
+ %macro OPTIMIZED_LOOP_STEP 0
+     lea stepd, [stepsd - 1]
+     cmp stepd, 0
+@@ -432,14 +579,14 @@ SECTION .text
+ %macro HORIZ_SLICE 0
+ %if UNIX64
+ %if cpuflag(avx512) || cpuflag(avx2)
+-cglobal horiz_slice, 5, 12, mmnum, 0-mmsize*4, buffer, width, height, steps, \
++cglobal horiz_slice, 5, 12, mmnum, 0-mmsize*5, buffer, width, height, steps, \
+                                           localbuf, x, y, step, stride, remain, ptr, mask
+ %else
+ cglobal horiz_slice, 4, 9, 9, ptr, width, height, steps, x, y, step, stride, remain
+ %endif
+ %else
+ %if cpuflag(avx512) || cpuflag(avx2)
+-cglobal horiz_slice, 5, 12, mmnum, 0-mmsize*4, buffer, width, height, steps, nu, bscale, \
++cglobal horiz_slice, 5, 12, mmnum, 0-mmsize*5, buffer, width, height, steps, nu, bscale, \
+                                           localbuf, x, y, step, stride, remain, ptr, mask
+ %else
+ cglobal horiz_slice, 4, 9, 9, ptr, width, height, steps, nu, bscale, x, y, step, stride, remain
+@@ -469,9 +616,19 @@ cglobal horiz_slice, 4, 9, 9, ptr, width, height, steps, nu, bscale, x, y, step,
+ %else
+     movd         xm2, widthd
+     VBROADCASTSS  m2, xm2
++    mulps         m4, m0, m0        ; nu^2
++    mulps         m5, m4, m0        ; nu^3
++    mulps         m6, m4, m4        ; nu^4
++    mova [rsp +  0], m4
++    mova [rsp + 32], m5
++    mova [rsp + 64], m6
++    mova [rsp + 96], m1             ; bscale
+ %endif
+ 
+     vpmulld m2, m2, [gblur_vindex_width] ; vindex width
++%if mmsize == AVX2_MMSIZE
++    mova [rsp + 128], m2            ; vindex_width
++%endif
+ 
+     xor yq, yq ; y = 0
+     xor xq, xq ; x = 0
+@@ -486,6 +643,90 @@ cglobal horiz_slice, 4, 9, 9, ptr, width, height, steps, nu, bscale, x, y, step,
+     imul ptrq, widthq
+     lea  ptrq, [bufferq + ptrq*4]
+ 
++%if mmsize == AVX2_MMSIZE
++    mova m2, [rsp + 128]
++    mova m1, [rsp + 96]
++    KXNOR m5, k7
++    VGATHERDPS m3, [ptrq + m2*4], m5, k7
++    mulps m1, m3, m1                ; y_prev kept live in m1 (0 stack spills!)
++    movu [localbufq], m1
++    add ptrq, 4
++    add localbufq, mmsize
++
++    ; Filter rightwards (8x8 transpose + 4+4 parallel prefix scan, zero spills)
++    lea xq, [widthq - 1]
++    cmp xq, cols
++    jl .avx2_x_scalar_check
++    .loop_x:
++        GATHERPS_AVX2_8
++        TRANSPOSE_8X8_AVX2
++        WRITE_LOCAL_BUFFER_AVX2_SCAN
++
++        add ptrq,      mmsize
++        add localbufq, rows * mmsize
++        sub xq,        cols
++        cmp xq,        cols
++        jge .loop_x
++
++.avx2_x_scalar_check:
++    mova m3, m1
++    mova m1, [rsp + 96]             ; restore bscale
++    mova m2, [rsp + 128]            ; restore vindex_width
++    cmp xq, 0
++    jle .bscale_scalar
++    .loop_x_scalar:
++        KXNOR m5, k7
++        VGATHERDPS m4, [ptrq + m2*4], m5, k7
++        FMULADD_PS m3, m3, m0, m4, m3
++        movu [localbufq], m3
++
++        add ptrq,      0x4
++        add localbufq, mmsize
++        dec xq
++        cmp xq,        0
++        jg .loop_x_scalar
++
++    .bscale_scalar:
++        OPTIMIZED_LOOP_STEP
++        sub ptrq, 4
++        sub localbufq, mmsize
++        mulps m3, m1
++        KXNOR m5, k7, maskq
++        VSCATTERDPS ptrq, strideq, m2, maskq, k7, 3, widthq, remainq
++
++    ; Filter leftwards (4+4 parallel prefix scan + 8x8 transpose, zero spills)
++    mova m1, m3                     ; y_prev in m1
++    lea xq, [widthq - 1]
++    cmp xq, cols
++    jl .avx2_x_back_scalar_check
++    .loop_x_back:
++        sub localbufq, rows * mmsize
++        READ_LOCAL_BUFFER_AVX2_SCAN
++        TRANSPOSE_8X8_AVX2
++        sub ptrq, mmsize
++        SCATTERPS_AVX2_8
++
++        sub xq, cols
++        cmp xq, cols
++        jge .loop_x_back
++
++.avx2_x_back_scalar_check:
++    mova m3, m1
++    mova m1, [rsp + 96]
++    mova m2, [rsp + 128]
++    cmp xq, 0
++    jle .end_loop_x
++    .loop_x_back_scalar:
++        sub ptrq, 0x4
++        sub localbufq, mmsize
++        FMULADD_PS m3, m3, m0, [localbufq], m3
++        KXNOR m5, k7, maskq
++        VSCATTERDPS ptrq, strideq, m2, maskq, k7, 3, widthq, remainq
++
++        dec xq
++        cmp xq, 0
++        jg .loop_x_back_scalar
++%else
+     KXNOR m5, k7
+     VGATHERDPS m3, [ptrq + m2*4], m5, k7
+     mulps m3, m1
+@@ -561,6 +802,7 @@ cglobal horiz_slice, 4, 9, 9, ptr, width, height, steps, nu, bscale, x, y, step,
+         dec xq
+         cmp xq, 0
+         jg .loop_x_back_scalar
++%endif
+ 
+     .end_loop_x:
+ 
+@@ -848,12 +1090,12 @@ POSTSCALE_SLICE
+ ;*******************************************************************************
+ %macro VERTI_SLICE 0
+ %if UNIX64
+-cglobal verti_slice, 6, 12, 9, 0-mmsize*2, buffer, width, height, cbegin, cend, \
+-                                         steps, x, y, cwidth, step, ptr, stride
++cglobal verti_slice, 6, 12, 10, 0-mmsize*2, buffer, width, height, cbegin, cend, \
++                                          steps, x, y, cwidth, step, ptr, stride
+ %else
+-cglobal verti_slice, 6, 12, 9, 0-mmsize*2, buffer, width, height, cbegin, cend, \
+-                                         steps, nu, bscale, x, y, cwidth, step, \
+-                                         ptr, stride
++cglobal verti_slice, 6, 12, 10, 0-mmsize*2, buffer, width, height, cbegin, cend, \
++                                          steps, nu, bscale, x, y, cwidth, step, \
++                                          ptr, stride
+ %endif
+ %assign cols mmsize/4
+ %if WIN64
+@@ -872,12 +1114,147 @@ cglobal verti_slice, 6, 12, 9, 0-mmsize*2, buffer, width, height, cbegin, cend,
+     lea strideq, [widthq * 4]
+ 
+     xor xq, xq ; x = 0
+-    cmp cwidthq, cols
+-    jl .x_scalar
+     cmp cwidthq, 0x0
+     je .end_scalar
+ 
++    ; 8-strip interleaved vertical pass (64 cols AVX2 / 128 cols AVX-512):
++    ; hides the 8-cycle mulps+addps loop-carried dependency with 0-ULP bit-exactness.
++    cmp cwidthq, 8*cols
++    jl .check_x1
++    sub cwidthq, 8*cols
++.loop_x8:
++    xor stepq, stepq
++    .loop_step8:
++        lea ptrq, [xq + cbeginq]
++        lea ptrq, [bufferq + ptrq*4]
++
++        movu  m2, [ptrq + 0*mmsize]
++        movu  m3, [ptrq + 1*mmsize]
++        movu  m4, [ptrq + 2*mmsize]
++        movu  m5, [ptrq + 3*mmsize]
++        movu  m6, [ptrq + 4*mmsize]
++        movu  m7, [ptrq + 5*mmsize]
++        movu  m8, [ptrq + 6*mmsize]
++        movu  m9, [ptrq + 7*mmsize]
++        mulps m2, m1
++        mulps m3, m1
++        mulps m4, m1
++        mulps m5, m1
++        mulps m6, m1
++        mulps m7, m1
++        mulps m8, m1
++        mulps m9, m1
++        movu [ptrq + 0*mmsize], m2
++        movu [ptrq + 1*mmsize], m3
++        movu [ptrq + 2*mmsize], m4
++        movu [ptrq + 3*mmsize], m5
++        movu [ptrq + 4*mmsize], m6
++        movu [ptrq + 5*mmsize], m7
++        movu [ptrq + 6*mmsize], m8
++        movu [ptrq + 7*mmsize], m9
++
++        mov yq, 1
++        cmp yq, heightq
++        jge .end_y_down8
++        .loop_y_down8:
++            add ptrq, strideq
++            mulps m2, m0
++            mulps m3, m0
++            mulps m4, m0
++            mulps m5, m0
++            mulps m6, m0
++            mulps m7, m0
++            mulps m8, m0
++            mulps m9, m0
++            addps m2, [ptrq + 0*mmsize]
++            addps m3, [ptrq + 1*mmsize]
++            addps m4, [ptrq + 2*mmsize]
++            addps m5, [ptrq + 3*mmsize]
++            addps m6, [ptrq + 4*mmsize]
++            addps m7, [ptrq + 5*mmsize]
++            addps m8, [ptrq + 6*mmsize]
++            addps m9, [ptrq + 7*mmsize]
++            movu [ptrq + 0*mmsize], m2
++            movu [ptrq + 1*mmsize], m3
++            movu [ptrq + 2*mmsize], m4
++            movu [ptrq + 3*mmsize], m5
++            movu [ptrq + 4*mmsize], m6
++            movu [ptrq + 5*mmsize], m7
++            movu [ptrq + 6*mmsize], m8
++            movu [ptrq + 7*mmsize], m9
++
++            inc yq
++            cmp yq, heightq
++            jl .loop_y_down8
++        .end_y_down8:
++
++        mulps m2, m1
++        mulps m3, m1
++        mulps m4, m1
++        mulps m5, m1
++        mulps m6, m1
++        mulps m7, m1
++        mulps m8, m1
++        mulps m9, m1
++        movu [ptrq + 0*mmsize], m2
++        movu [ptrq + 1*mmsize], m3
++        movu [ptrq + 2*mmsize], m4
++        movu [ptrq + 3*mmsize], m5
++        movu [ptrq + 4*mmsize], m6
++        movu [ptrq + 5*mmsize], m7
++        movu [ptrq + 6*mmsize], m8
++        movu [ptrq + 7*mmsize], m9
++
++        dec yq
++        jle .end_y_up8
++        .loop_y_up8:
++            sub ptrq, strideq
++            mulps m2, m0
++            mulps m3, m0
++            mulps m4, m0
++            mulps m5, m0
++            mulps m6, m0
++            mulps m7, m0
++            mulps m8, m0
++            mulps m9, m0
++            addps m2, [ptrq + 0*mmsize]
++            addps m3, [ptrq + 1*mmsize]
++            addps m4, [ptrq + 2*mmsize]
++            addps m5, [ptrq + 3*mmsize]
++            addps m6, [ptrq + 4*mmsize]
++            addps m7, [ptrq + 5*mmsize]
++            addps m8, [ptrq + 6*mmsize]
++            addps m9, [ptrq + 7*mmsize]
++            movu [ptrq + 0*mmsize], m2
++            movu [ptrq + 1*mmsize], m3
++            movu [ptrq + 2*mmsize], m4
++            movu [ptrq + 3*mmsize], m5
++            movu [ptrq + 4*mmsize], m6
++            movu [ptrq + 5*mmsize], m7
++            movu [ptrq + 6*mmsize], m8
++            movu [ptrq + 7*mmsize], m9
++
++            dec yq
++            jg .loop_y_up8
++        .end_y_up8:
++
++        inc stepq
++        cmp stepq, stepsq
++        jl .loop_step8
++
++    add xq, 8*cols
++    cmp xq, cwidthq
++    jle .loop_x8
++
++    add cwidthq, 8*cols
++.check_x1:
++    cmp xq, cwidthq
++    jge .end_scalar
+     sub cwidthq, cols
++    cmp xq, cwidthq
++    jle .loop_x
++    add cwidthq, cols
++    jmp .x_scalar
+ .loop_x:
+     xor stepq, stepq
+     .loop_step:
+-- 
+2.49.0.windows.1
+
