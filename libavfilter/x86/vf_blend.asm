@@ -29,12 +29,14 @@ SECTION_RODATA
 ps_255: times 4 dd 255.0
 pd_32768 : times 4 dd 32768
 pd_65535 : times 4 dd 65535
-pw_1:   times 8 dw 1
-pw_128: times 8 dw 128
-pw_255: times 8 dw 255
-pb_127: times 16 db 127
-pb_128: times 16 db 128
-pb_255: times 16 db 255
+pw_1:     times 8 dw 1
+pw_128:   times 8 dw 128
+pw_255:   times 8 dw 255
+pw_257:   times 8 dw 257
+pw_32768: times 8 dw 32768
+pb_127:   times 16 db 127
+pb_128:   times 16 db 128
+pb_255:   times 16 db 255
 
 SECTION .text
 
@@ -67,194 +69,323 @@ RET
 %endmacro
 
 %macro BLEND_SIMPLE 2-3 0
-BLEND_INIT %1, 2, %3
+BLEND_INIT %1, 4, %3
+    test widthd, mmsize
+    jnz .odd_row
+.nextrow:
+    mov        xq, widthq
+ALIGN 32
+    .loop2:
+        movu            m0, [topq + xq]
+        movu            m2, [topq + xq + mmsize]
+%if cpuflag(avx)
+        p%2             m0, [bottomq + xq]
+        p%2             m2, [bottomq + xq + mmsize]
+%else
+        movu            m1, [bottomq + xq]
+        movu            m3, [bottomq + xq + mmsize]
+        p%2             m0, m1
+        p%2             m2, m3
+%endif
+        movu   [dstq + xq], m0
+        movu   [dstq + xq + mmsize], m2
+        add             xq, 2 * mmsize
+    jl .loop2
+BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
+        movu            m0, [topq + xq]
+        movu            m1, [bottomq + xq]
+        p%2             m0, m1
+        movu   [dstq + xq], m0
+        add             xq, mmsize
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
+%endmacro
+
+; %1 name , %2 src (b or w), %3 inter (w or d), %4 (1 if 16bit, not set if 8 bit)
+; clip(a - b + MID, 0, MAX) == psubs(a ^ MID, b ^ MID) ^ MID (native width, 0 shuffles, 2x unrolled)
+%macro GRAINEXTRACT 3-4 0
+BLEND_INIT %1, 6, %4
+%if %4 ; 16 bit
+    VBROADCASTI128 m5, [pw_32768]
+%else
+    VBROADCASTI128 m5, [pb_128]
+%endif
+    test widthd, mmsize
+    jnz .odd_row
+.nextrow:
+    mov        xq, widthq
+ALIGN 32
+    .loop2:
+%if cpuflag(avx)
+        pxor           m0, m5, [topq + xq]
+        pxor           m1, m5, [bottomq + xq]
+        pxor           m2, m5, [topq + xq + mmsize]
+        pxor           m3, m5, [bottomq + xq + mmsize]
+%else
+        movu           m0, [topq + xq]
+        movu           m1, [bottomq + xq]
+        movu           m2, [topq + xq + mmsize]
+        movu           m3, [bottomq + xq + mmsize]
+        pxor           m0, m5
+        pxor           m1, m5
+        pxor           m2, m5
+        pxor           m3, m5
+%endif
+        psubs%2        m0, m1
+        psubs%2        m2, m3
+        pxor           m0, m5
+        pxor           m2, m5
+        movu  [dstq + xq], m0
+        movu  [dstq + xq + mmsize], m2
+        add            xq, 2 * mmsize
+    jl .loop2
+BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
+        movu           m0, [topq + xq]
+        movu           m1, [bottomq + xq]
+        pxor           m0, m5
+        pxor           m1, m5
+        psubs%2        m0, m1
+        pxor           m0, m5
+        movu  [dstq + xq], m0
+        add            xq, mmsize
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
+%endmacro
+
+; Native-width zero-shuffle multiply: floor(a*b/255) == ((a*b + 1) * 257) >> 16
+%macro MULTIPLY_BYTES 6 ; a, b, t0, t1, pw_255, pw_1, (pw_257 in m6)
+    pand            %3, %1, %5           ; a_even
+    pand            %4, %2, %5           ; b_even
+    psrlw           %1, 8                ; a_odd
+    psrlw           %2, 8                ; b_odd
+    pmullw          %3, %4
+    pmullw          %1, %2
+    paddw           %3, %6
+    paddw           %1, %6
+    pmulhuw         %3, m6
+    pmulhuw         %1, m6
+    psllw           %1, 8
+    por             %1, %3
+%endmacro
+
+%macro BLEND_MULTIPLY 0
+BLEND_INIT multiply, 7
+    VBROADCASTI128 m4, [pw_255]
+    VBROADCASTI128 m5, [pw_1]
+    VBROADCASTI128 m6, [pw_257]
 .nextrow:
     mov        xq, widthq
 
     .loop:
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
-        p%2             m0, m1
+        MULTIPLY_BYTES  m0, m1, m2, m3, m4, m5
         movu   [dstq + xq], m0
         add             xq, mmsize
     jl .loop
 BLEND_END
 %endmacro
 
-; %1 name , %2 src (b or w), %3 inter (w or d), %4 (1 if 16bit, not set if 8 bit)
-%macro GRAINEXTRACT 3-4 0
-BLEND_INIT %1, 6, %4
-    pxor           m4, m4
-%if %4 ; 16 bit
-    VBROADCASTI128 m5, [pd_32768]
-%else
-    VBROADCASTI128 m5, [pw_128]
-%endif
-.nextrow:
-    mov        xq, widthq
-    .loop:
-        movu           m1, [topq + xq]
-        movu           m3, [bottomq + xq]
-
-        punpckl%2%3      m0, m1, m4
-        punpckh%2%3      m1, m4
-        punpckl%2%3      m2, m3, m4
-        punpckh%2%3      m3, m4
-
-        padd%3          m0, m5
-        padd%3          m1, m5
-        psub%3          m0, m2
-        psub%3          m1, m3
-
-        packus%3%2       m0, m1
-
-        movu  [dstq + xq], m0
-        add            xq, mmsize
-    jl .loop
-BLEND_END
-%endmacro
-
-%macro MULTIPLY 3 ; a, b, pw_1
-    pmullw          %1, %2               ; xxxxxxxx  a * b
-    paddw           %1, %3
-    psrlw           %2, %1, 8
-    paddw           %1, %2
-    psrlw           %1, 8                ; 00xx00xx  a * b / 255
-%endmacro
-
-%macro SCREEN 4   ; a, b, pw_1, pw_255
-    pxor            %1, %4               ; 00xx00xx  255 - a
-    pxor            %2, %4
-    MULTIPLY        %1, %2, %3
-    pxor            %1, %4               ; 00xx00xx  255 - x / 255
-%endmacro
-
-%macro BLEND_MULTIPLY 0
-BLEND_INIT multiply, 6
-    pxor       m4, m4
-    VBROADCASTI128       m5, [pw_1]
-.nextrow:
-    mov        xq, widthq
-
-    .loop:
-        movu           m1, [topq + xq]
-        movu           m3, [bottomq + xq]
-        punpcklbw      m0, m1, m4
-        punpckhbw      m1, m4
-        punpcklbw      m2, m3, m4
-        punpckhbw      m3, m4
-
-        MULTIPLY        m0, m2, m5
-        MULTIPLY        m1, m3, m5
-
-        packuswb       m0, m1
-        movu  [dstq + xq], m0
-        add            xq, mmsize
-    jl .loop
-BLEND_END
-%endmacro
-
 %macro BLEND_SCREEN 0
-BLEND_INIT screen, 7
-    pxor       m4, m4
-
-    VBROADCASTI128       m5, [pw_1]
-    VBROADCASTI128       m6, [pw_255]
+BLEND_INIT screen, 8
+    VBROADCASTI128 m4, [pw_255]
+    VBROADCASTI128 m5, [pw_1]
+    VBROADCASTI128 m6, [pw_257]
+    pcmpeqb        m7, m7
 .nextrow:
     mov        xq, widthq
-
+ALIGN 32
     .loop:
-        movu           m1, [topq + xq]
-        movu           m3, [bottomq + xq]
-        punpcklbw      m0, m1, m4
-        punpckhbw      m1, m4
-        punpcklbw      m2, m3, m4
-        punpckhbw      m3, m4
-
-        SCREEN          m0, m2, m5, m6
-        SCREEN          m1, m3, m5, m6
-
-        packuswb       m0, m1
-        movu  [dstq + xq], m0
-        add            xq, mmsize
+%if cpuflag(avx)
+        pxor            m0, m7, [topq + xq]
+        pxor            m1, m7, [bottomq + xq]
+%else
+        movu            m0, [topq + xq]
+        movu            m1, [bottomq + xq]
+        pxor            m0, m7
+        pxor            m1, m7
+%endif
+        MULTIPLY_BYTES  m0, m1, m2, m3, m4, m5
+        pxor            m0, m7
+        movu   [dstq + xq], m0
+        add             xq, mmsize
     jl .loop
 BLEND_END
 %endmacro
 
 ;%1 name, %2 (b or w), %3 (set if 16 bit)
 %macro AVERAGE 2-3 0
-BLEND_INIT %1, 3, %3
-    pcmpeqb        m2, m2
-
+BLEND_INIT %1, 5, %3
+    pcmpeqb        m4, m4
+    test widthd, mmsize
+    jnz .odd_row
 .nextrow:
     mov        xq, widthq
-
-.loop:
+ALIGN 32
+.loop2:
+%if cpuflag(avx)
+    pxor           m0, m4, [topq + xq]
+    pxor           m1, m4, [bottomq + xq]
+    pxor           m2, m4, [topq + xq + mmsize]
+    pxor           m3, m4, [bottomq + xq + mmsize]
+%else
     movu           m0, [topq + xq]
     movu           m1, [bottomq + xq]
-    pxor           m0, m2
-    pxor           m1, m2
+    movu           m2, [topq + xq + mmsize]
+    movu           m3, [bottomq + xq + mmsize]
+    pxor           m0, m4
+    pxor           m1, m4
+    pxor           m2, m4
+    pxor           m3, m4
+%endif
     pavg%2         m0, m1
-    pxor           m0, m2
+    pavg%2         m2, m3
+    pxor           m0, m4
+    pxor           m2, m4
+    movu  [dstq + xq], m0
+    movu  [dstq + xq + mmsize], m2
+    add            xq, 2 * mmsize
+    jl .loop2
+BLEND_END
+.odd_row:
+    mov        xq, widthq
+.odd_loop:
+    movu           m0, [topq + xq]
+    movu           m1, [bottomq + xq]
+    pxor           m0, m4
+    pxor           m1, m4
+    pavg%2         m0, m1
+    pxor           m0, m4
     movu  [dstq + xq], m0
     add            xq, mmsize
-    jl .loop
-BLEND_END
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
 %endmacro
 
 ; %1 name , %2 src (b or w), %3 inter (w or d), %4 (1 if 16bit, not set if 8 bit)
+; clip(a + b - MID, 0, MAX) == padds(a ^ MID, b ^ MID) ^ MID (native width, 0 shuffles, 2x unrolled)
 %macro GRAINMERGE 3-4 0
 BLEND_INIT %1, 6, %4
-    pxor       m4, m4
 %if %4 ; 16 bit
-    VBROADCASTI128       m5, [pd_32768]
+    VBROADCASTI128 m5, [pw_32768]
 %else
-    VBROADCASTI128       m5, [pw_128]
+    VBROADCASTI128 m5, [pb_128]
 %endif
+    test widthd, mmsize
+    jnz .odd_row
 .nextrow:
     mov        xq, widthq
-
-    .loop:
-        movu           m1, [topq + xq]
-        movu           m3, [bottomq + xq]
-
-        punpckl%2%3    m0, m1, m4
-        punpckh%2%3    m1, m4
-        punpckl%2%3    m2, m3, m4
-        punpckh%2%3    m3, m4
-
-        padd%3         m0, m2
-        padd%3         m1, m3
-        psub%3         m0, m5
-        psub%3         m1, m5
-
-        packus%3%2     m0, m1
-
+ALIGN 32
+    .loop2:
+%if cpuflag(avx)
+        pxor           m0, m5, [topq + xq]
+        pxor           m1, m5, [bottomq + xq]
+        pxor           m2, m5, [topq + xq + mmsize]
+        pxor           m3, m5, [bottomq + xq + mmsize]
+%else
+        movu           m0, [topq + xq]
+        movu           m1, [bottomq + xq]
+        movu           m2, [topq + xq + mmsize]
+        movu           m3, [bottomq + xq + mmsize]
+        pxor           m0, m5
+        pxor           m1, m5
+        pxor           m2, m5
+        pxor           m3, m5
+%endif
+        padds%2        m0, m1
+        padds%2        m2, m3
+        pxor           m0, m5
+        pxor           m2, m5
+        movu  [dstq + xq], m0
+        movu  [dstq + xq + mmsize], m2
+        add            xq, 2 * mmsize
+    jl .loop2
+BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
+        movu           m0, [topq + xq]
+        movu           m1, [bottomq + xq]
+        pxor           m0, m5
+        pxor           m1, m5
+        padds%2        m0, m1
+        pxor           m0, m5
         movu  [dstq + xq], m0
         add            xq, mmsize
-    jl .loop
-BLEND_END
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
 %endmacro
 
+; (top + bottom >= 255) ? 255 : 0 == pcmpeqb(paddusb(top, bottom), 0xFF)
 %macro HARDMIX 0
 BLEND_INIT hardmix, 5
-    VBROADCASTI128       m2, [pb_255]
-    VBROADCASTI128       m3, [pb_128]
-    VBROADCASTI128       m4, [pb_127]
+    pcmpeqb              m4, m4
+    test widthd, mmsize
+    jnz .odd_row
 .nextrow:
     mov        xq, widthq
-
-    .loop:
+ALIGN 32
+    .loop2:
+        movu            m0, [topq + xq]
+        movu            m2, [topq + xq + mmsize]
+%if cpuflag(avx)
+        paddusb         m0, [bottomq + xq]
+        paddusb         m2, [bottomq + xq + mmsize]
+%else
+        movu            m1, [bottomq + xq]
+        movu            m3, [bottomq + xq + mmsize]
+        paddusb         m0, m1
+        paddusb         m2, m3
+%endif
+        pcmpeqb         m0, m4
+        pcmpeqb         m2, m4
+        movu   [dstq + xq], m0
+        movu   [dstq + xq + mmsize], m2
+        add             xq, 2 * mmsize
+    jl .loop2
+BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
-        pxor            m1, m4
-        pxor            m0, m3
-        pcmpgtb         m1, m0
-        pxor            m1, m2
-        movu   [dstq + xq], m1
+        paddusb         m0, m1
+        pcmpeqb         m0, m4
+        movu   [dstq + xq], m0
         add             xq, mmsize
-    jl .loop
-BLEND_END
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
 %endmacro
 
 %macro DIVIDE 0
@@ -290,126 +421,206 @@ BLEND_END
 
 %macro PHOENIX 2-3 0
 ; %1 name, %2 b or w, %3 (opt) 1 if 16 bit
-BLEND_INIT %1, 4, %3
-    VBROADCASTI128       m3, [pb_255]
+; min(a,b) - max(a,b) + MAX == MAX - |a - b| == ~((a -_us b) | (b -_us a))
+BLEND_INIT %1, 6, %3
+    pcmpeqb         m5, m5
+    test widthd, mmsize
+    jnz .odd_row
 .nextrow:
     mov        xq, widthq
-
-    .loop:
+ALIGN 32
+    .loop2:
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
-        mova            m2, m0
-        pminu%2         m0, m1
-        pmaxu%2         m1, m2
-        mova            m2, m3
-        psubus%2        m2, m1
-        paddus%2        m2, m0
+        movu            m3, [topq + xq + mmsize]
+        movu            m4, [bottomq + xq + mmsize]
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        pxor            m2, m5
+        psubus%2        m0, m3, m4
+        psubus%2        m4, m3
+        por             m0, m4
+        pxor            m0, m5
+        movu   [dstq + xq], m2
+        movu   [dstq + xq + mmsize], m0
+        add             xq, 2 * mmsize
+    jl .loop2
+BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
+        movu            m0, [topq + xq]
+        movu            m1, [bottomq + xq]
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        pxor            m2, m5
         movu   [dstq + xq], m2
         add             xq, mmsize
-    jl .loop
-BLEND_END
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
 %endmacro
 
 ; %1 name , %2 src (b or w), %3 inter (w or d), %4 (1 if 16bit, not set if 8 bit)
+; |a - b| == (a -_us b) | (b -_us a) (native width, 0 shuffles, 2x unrolled)
 %macro DIFFERENCE 3-4 0
-BLEND_INIT %1, 5, %4
-    pxor       m2, m2
+BLEND_INIT %1, 6, %4
+    test widthd, mmsize
+    jnz .odd_row
 .nextrow:
     mov        xq, widthq
-
-    .loop:
+ALIGN 32
+    .loop2:
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
-        punpckh%2%3     m3, m0, m2
-        punpckl%2%3     m0, m2
-        punpckh%2%3     m4, m1, m2
-        punpckl%2%3     m1, m2
-        psub%3          m0, m1
-        psub%3          m3, m4
-%if %4; 16 bit
-        pabsd           m0, m0
-        pabsd           m3, m3
-%else
-        ABS2            m0, m3, m1, m4
-%endif
-        packus%3%2      m0, m3
-        movu   [dstq + xq], m0
-        add             xq, mmsize
-    jl .loop
+        movu            m3, [topq + xq + mmsize]
+        movu            m4, [bottomq + xq + mmsize]
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        psubus%2        m5, m3, m4
+        psubus%2        m4, m3
+        por             m5, m4
+        movu   [dstq + xq], m2
+        movu   [dstq + xq + mmsize], m5
+        add             xq, 2 * mmsize
+    jl .loop2
 BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
+        movu            m0, [topq + xq]
+        movu            m1, [bottomq + xq]
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        movu   [dstq + xq], m2
+        add             xq, mmsize
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
 %endmacro
 
 ; %1 name , %2 src (b or w), %3 inter (w or d), %4 (1 if 16bit, not set if 8 bit)
+; |MAX - a - b| == |(~a) - b| == ((~a) -_us b) | (b -_us (~a)) (native width, 0 shuffles, 2x unrolled)
 %macro EXTREMITY 3-4 0
-BLEND_INIT %1, 8, %4
-    pxor       m2, m2
-%if %4; 16 bit
-    VBROADCASTI128       m4, [pd_65535]
-%else
-    VBROADCASTI128       m4, [pw_255]
-%endif
+BLEND_INIT %1, 6, %4
+    pcmpeqb         m5, m5
+    test widthd, mmsize
+    jnz .odd_row
 .nextrow:
     mov        xq, widthq
-
-    .loop:
+ALIGN 32
+    .loop2:
+%if cpuflag(avx)
+        pxor            m0, m5, [topq + xq]
+        movu            m1, [bottomq + xq]
+        pxor            m3, m5, [topq + xq + mmsize]
+        movu            m4, [bottomq + xq + mmsize]
+%else
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
-        punpckh%2%3     m5, m0, m2
-        punpckl%2%3     m0, m2
-        punpckh%2%3     m6, m1, m2
-        punpckl%2%3     m1, m2
-        psub%3          m3, m4, m0
-        psub%3          m7, m4, m5
-        psub%3          m3, m1
-        psub%3          m7, m6
-%if %4; 16 bit
-        pabsd           m3, m3
-        pabsd           m7, m7
-%else
-        ABS2            m3, m7, m1, m6
+        movu            m3, [topq + xq + mmsize]
+        movu            m4, [bottomq + xq + mmsize]
+        pxor            m0, m5
+        pxor            m3, m5
 %endif
-        packus%3%2      m3, m7
-        movu   [dstq + xq], m3
-        add             xq, mmsize
-    jl .loop
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        psubus%2        m0, m3, m4
+        psubus%2        m4, m3
+        por             m0, m4
+        movu   [dstq + xq], m2
+        movu   [dstq + xq + mmsize], m0
+        add             xq, 2 * mmsize
+    jl .loop2
 BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
+        movu            m0, [topq + xq]
+        movu            m1, [bottomq + xq]
+        pxor            m0, m5
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        movu   [dstq + xq], m2
+        add             xq, mmsize
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
 %endmacro
 
+; MAX - |MAX - a - b| == ~(|(~a) - b|) (native width, 0 shuffles, 2x unrolled)
 %macro NEGATION 3-4 0
-BLEND_INIT %1, 8, %4
-    pxor       m2, m2
-%if %4; 16 bit
-    VBROADCASTI128       m4, [pd_65535]
-%else
-    VBROADCASTI128       m4, [pw_255]
-%endif
+BLEND_INIT %1, 6, %4
+    pcmpeqb         m5, m5
+    test widthd, mmsize
+    jnz .odd_row
 .nextrow:
     mov        xq, widthq
-
-    .loop:
+ALIGN 32
+    .loop2:
+%if cpuflag(avx)
+        pxor            m0, m5, [topq + xq]
+        movu            m1, [bottomq + xq]
+        pxor            m3, m5, [topq + xq + mmsize]
+        movu            m4, [bottomq + xq + mmsize]
+%else
         movu            m0, [topq + xq]
         movu            m1, [bottomq + xq]
-        punpckh%2%3     m5, m0, m2
-        punpckl%2%3     m0, m2
-        punpckh%2%3     m6, m1, m2
-        punpckl%2%3     m1, m2
-        psub%3          m3, m4, m0
-        psub%3          m7, m4, m5
-        psub%3          m3, m1
-        psub%3          m7, m6
-%if %4; 16 bit
-        pabsd           m3, m3
-        pabsd           m7, m7
-%else
-        ABS2            m3, m7, m1, m6
+        movu            m3, [topq + xq + mmsize]
+        movu            m4, [bottomq + xq + mmsize]
+        pxor            m0, m5
+        pxor            m3, m5
 %endif
-        psub%3          m0, m4, m3
-        psub%3          m1, m4, m7
-        packus%3%2      m0, m1
-        movu   [dstq + xq], m0
-        add             xq, mmsize
-    jl .loop
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        pxor            m2, m5
+        psubus%2        m0, m3, m4
+        psubus%2        m4, m3
+        por             m0, m4
+        pxor            m0, m5
+        movu   [dstq + xq], m2
+        movu   [dstq + xq + mmsize], m0
+        add             xq, 2 * mmsize
+    jl .loop2
 BLEND_END
+.odd_row:
+    mov        xq, widthq
+    .odd_loop:
+        movu            m0, [topq + xq]
+        movu            m1, [bottomq + xq]
+        pxor            m0, m5
+        psubus%2        m2, m0, m1
+        psubus%2        m1, m0
+        por             m2, m1
+        pxor            m2, m5
+        movu   [dstq + xq], m2
+        add             xq, mmsize
+    jl .odd_loop
+    add          topq, top_linesizeq
+    add       bottomq, bottom_linesizeq
+    add          dstq, dst_linesizeq
+    sub          endd, 1
+    jg .odd_row
+RET
 %endmacro
 
 INIT_XMM sse2
