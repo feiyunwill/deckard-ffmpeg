@@ -1,0 +1,42 @@
+name: Independent CPU Benchmark Replication
+description: Submit independent zero-PGO checkasm or public real-footage benchmark results across Intel, AMD, or Apple Silicon CPUs
+title: "[Bench] <CPU Model> (<OS / Compiler>)"
+labels: ["benchmark", "replication"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for independently replicating `deckard-ffmpeg` benchmarks!
+        We publish all verified community replications (including regressions or flat results!) in our Multi-CPU Verification Table.
+        **Rules:** Real public footage only (via `bench/run_public_bench.ps1` / `.sh`) or upstream unmodified `./tests/checkasm/checkasm --bench`. Zero synthetic clips.
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU Model, RAM & OS
+      placeholder: "e.g., AMD Ryzen 9 9950X / Intel Core Ultra 9 285K / Apple M4 Max — Ubuntu 24.04 / Windows 11 / macOS 15"
+    validations:
+      required: true
+  - type: input
+    id: compiler
+    attributes:
+      label: Compiler & Build Mode
+      placeholder: "e.g., GCC 14.2 (zero PGO) / Clang 19 (zero PGO) / Prebuilt Win64 deckard-9.1-p5 zip"
+    validations:
+      required: true
+  - type: textarea
+    id: checkasm
+    attributes:
+      label: "Unmodified `checkasm --bench` Output (h264qpel / h264dsp / hevc_idct / proresdsp / sw_scale)"
+      placeholder: "Paste raw output from ./tests/checkasm/checkasm --test=h264qpel --bench (or h264dsp / hevc_idct / proresdsp)"
+      render: text
+  - type: textarea
+    id: real_footage
+    attributes:
+      label: "Real-Footage Output (`run_public_bench` or `-cpuflags -avx2` vs AVX2 1T)"
+      placeholder: "Paste raw timing + SHA-256 / FNV-64 parity lines"
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes, Regressions, or Observations
+      placeholder: "Any regressions, thermal/frequency notes, or build quirks?"

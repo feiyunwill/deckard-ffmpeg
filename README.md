@@ -5,14 +5,15 @@
 **A performance-engineered, strictly LGPL-2.1+, drop-in ABI-compatible fork of upstream FFmpeg `release/9.1`** — built for [Deckard Player](https://deckardplayer.com/ffmpeg/) and published openly for the community.
 
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/ (Daily Progress Log: https://deckardplayer.com/ffmpeg/?tab=progress)
-- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p4`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p4) (30 atomic optimization commits on top of upstream `release/9.1` `0cad0744d7`)
+- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p5`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p5) (32 atomic optimization commits on top of upstream `release/9.1` `0cad0744d7`)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
-- **Complete Research Catalog (28 Findings, Killed Hypotheses & Roadmap):** [`RESEARCH.md`](RESEARCH.md)
+- **Complete Research Catalog (28 Findings, 6 Rejected Experiments & Roadmap):** [`RESEARCH.md`](RESEARCH.md)
+- **Standalone Upstreamable Patch Series (5 Verified Patches for `code.ffmpeg.org` / `ffmpeg-devel`):** [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md)
+- **Independent Multi-CPU Replication:** [Submit Your Intel / AMD / Apple Silicon Benchmark](https://github.com/timsoret/deckard-ffmpeg/issues/new?template=benchmark-replication.yml)
 - **Real-Footage Public Repro Suite (zero synthetic files, zero private media):** [`bench/run_public_bench.ps1`](bench/run_public_bench.ps1) (Win64) · [`bench/run_public_bench.sh`](bench/run_public_bench.sh) (Linux/macOS) · [`bench/README.md`](bench/README.md)
-- **Standalone Upstreamable Bug-Fix Patch (`ff_yuv2nv{12,21}cX_avx2`):** [`patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch`](patches/upstream/0001-swscale-x86-fix-yuv2nv12cX-avx2-dither-and-overrun.patch)
 - **Full Diff vs Upstream FFmpeg 9.1:** [`compare/release/9.1...deckard/9.1`](https://github.com/timsoret/deckard-ffmpeg/compare/release/9.1...deckard/9.1)
 
-> **Platform scope:** All demux (`mov`, `matroska`, `file`, `demux`, `avio`), HEVC/H.264 CABAC & threading (`hevc/cabac`, `threadprogress`, `pthread_frame`), `libdav1d` dynamic `skip_frame` + lazy `dav1d_apply_grain()`, VP9 Vulkan-only CBS gate + `show_existing_frame` discard, and `libavutil` (`slicethread`, FIFO `buffer`) optimizations are portable C and CI-verified on **Linux x86_64**, **macOS Apple Silicon (ARM64)**, and **Windows x64**. As of **`deckard-9.1-p4`**, `deckard-ffmpeg` ships **both x86_64 AVX2/BMI2 SIMD** (`prores`, `hevc` 16x16/32x32 IDCT, `dnxhd` 10/12-bit dual-block IDCT, `swscale`) **and native Apple Silicon ARM64 NEON SIMD** (`prores_idct_put_{10,12}_neon` at **`3.67x`/`2.78x` vs C** on Apple M1 CI + `P010LE`/`P012LE`/`P016LE` NEON `swscale` inputs)!
+> **Platform scope:** All demux (`mov`, `matroska`, `file`, `demux`, `avio`), HEVC/H.264 CABAC & threading (`hevc/cabac`, `threadprogress`, `pthread_frame`), `libdav1d` dynamic `skip_frame` + lazy `dav1d_apply_grain()`, VP9 Vulkan-only CBS gate + `show_existing_frame` discard, and `libavutil` (`slicethread`, FIFO `buffer`) optimizations are portable C and CI-verified on **Linux x86_64**, **macOS Apple Silicon (ARM64)**, and **Windows x64**. As of **`deckard-9.1-p5`**, `deckard-ffmpeg` ships **both x86_64 AVX2/BMI2 SIMD** (including **H.264 8/10-bit QPel16, 10-bit Deblock, 8/10-bit IDCT8**, **HEVC 16×16/32×32 IDCT**, **ProRes**, **DNxHR 10/12-bit**, and **10/12-bit `swscale`**) **and native Apple Silicon ARM64 NEON SIMD** (`prores_idct_put_{10,12}_neon` at **`3.67x`/`2.78x` vs C** on Apple M1 CI + `P010LE`/`P012LE`/`P016LE` NEON `swscale` inputs)!
 
 ---
 
@@ -139,6 +140,39 @@ Anyone can reproduce these exact numbers on the exact same legally public, SHA-2
 - `4K10 -> 1080p BGRA (half bicubic)`: BtbN `707.7 ms` *(MMXEXT differs from C by `4.16M` bytes)* -> Deckard **`479.8 ms`** (**`0` diffs vs C, `1.47x` E2E**)
 - `4K10 -> 1080p P010LE (bicubic)` / `4K BGRA (full bilinear)`: **`1.55x`** / **`1.57x`** E2E with **`0` diffs**
 
+### Phase 5 — Zero-PGO, Identical-Compiler Hot-Codec Assembly Proof (`deckard-9.1-p5`, H.264 & HEVC)
+
+To separate **pure algorithmic & hand-written SIMD gains** from compiler/PGO tuning, every kernel below is measured with **ZERO PGO** on **identical Linux x86_64 GCC (`ubuntu-24.04` CI, Intel Xeon 6975P-C Granite Rapids)** using **upstream FFmpeg's own unmodified `tests/checkasm/checkasm --bench`** — directly beating FFmpeg 9.1's hand-written x264/FFmpeg SSSE3, SSE2, AVX, and MMXEXT assembly (all **67 shipped H.264 AVX2 functions** strictly faster; 3 slower/flat experiments were empirically caught and pruned — see [`RESEARCH.md`](RESEARCH.md)):
+
+| Unmodified Upstream `checkasm --bench` Kernel | Upstream Hand-Tuned ASM | `deckard-9.1-p5` AVX2 | Speedup vs Upstream ASM | vs C |
+|---|---:|---:|---:|---:|
+| **H.264 10-bit** `put_h264_qpel_16_mc20_10` (H) | `144.3` (SSSE3) | **`59.3`** | **`2.43x`** | `7.42x` |
+| **H.264 10-bit** `put_h264_qpel_16_mc10_10` (H+L2) | `154.6` (SSSE3) | **`65.6`** | **`2.36x`** | `7.21x` |
+| **H.264 10-bit** `put_h264_qpel_16_mc02_10` (V) | `109.2` (SSE2) | **`48.3`** | **`2.26x`** | `13.11x` |
+| **H.264 10-bit** `put_h264_qpel_16_mc11_10` / `mc22_10` | `245.1` / `314.7` (SSE2) | **`112.9`** / **`149.5`** | **`2.17x`** / **`2.11x`** | `9.79x` / `5.15x` |
+| **H.264 8-bit** `idct8_dc_add_8bpp` (8×8 DC, kills 1997 MMX) | `10.2` (MMXEXT) | **`5.0`** | **`2.04x`** | `11.25x` |
+| **H.264 8-bit** `put_h264_qpel_16_mc22_8` (2D HV) | `241.6` (SSSE3) / `189.7` (SSE2) | **`121.3`** | **`1.99x`** vs SSSE3 (**`1.56x`** vs SSE2) | `9.19x` |
+| **H.264 8-bit** `put_h264_qpel_16_mc01_8` / `mc02_8` (V) | `93.7` / `84.7` (SSE2) | **`49.7`** / **`45.3`** | **`1.89x`** / **`1.87x`** | `13.01x` / `13.60x` |
+| **H.264 8-bit** `put_h264_qpel_16_mc21_8` / `mc12_8` | `384.4` / `260.8` (SSSE3) | **`208.1`** / **`141.8`** | **`1.85x`** / **`1.84x`** | `8.22x` / `12.23x` |
+| **H.264 8-bit** `put_h264_qpel_16_mc11_8` / `mc20_8` / `mc10_8` | `229.7` / `143.1` / `142.9` (SSSE3) | **`130.5`** / **`82.3`** / **`82.7`** | **`1.76x`** / **`1.74x`** / **`1.73x`** | `9.38x` / `7.03x` / `7.47x` |
+| **H.264 10-bit** `v_loop_filter_luma_10bpp` (Deblock V) | `34.2` (AVX) | **`24.2`** | **`1.41x`** | `4.82x` |
+| **H.264 8-bit** `put_h264_qpel_8_mc01_8` (fused XMM V+L2) | `26.0` (SSE2) | **`22.7`** | **`1.15x`** | `7.31x` |
+| **H.264 10-bit** `idct8_add_10bpp` (8×8 IDCT) | `67.2` (AVX) | **`63.1`** | **`1.07x`** | `2.84x` |
+| **HEVC 10-bit** `hevc_idct_16x16_10` / `32x32_10` (`col_limit`) | `443.3` / `2245.9` (AVX) | **`223.2`** / **`1196.5`** | **`1.99x`** / **`1.88x`** | `13.62x` / `17.67x` |
+
+**Zero-PGO, Identical-Binary End-to-End Real 4K H.264 8-bit (`-threads 1`, `-cpuflags -avx2` vs AVX2):**
+- **Linux x86_64 GCC (Intel Xeon 6975P-C, zero PGO):** Public Jellyfin 4K60 H.264 (`jf_4k_avc_40m.mp4`, SHA-256 `247511299989ae9d`): `3.017s` -> **`2.954s` (`+2.1%`)**, bit-exact SHA-256 (`7c7751874c9befad`).
+- **Windows x64 MSVC (Intel Core i7-7800X, zero PGO):** Real 4K 100 Mbps H.264 camera master: `24.000s` (`12.50 cpu-fps`) -> **`22.422s` (`13.38 cpu-fps`, `+7.0%`)**, bit-exact SHA-256 (`EC8E0BEC81A53A8B == BtbN == Stock == Deckard`).
+
+### Multi-Architecture Verification Matrix (Community Replications Welcome!)
+
+| CPU / Microarchitecture | OS & Compiler (Build Mode) | Verified Highlights (Bit-Exact Parity) |
+|---|---|---|
+| **Intel Xeon 6975P-C** (Granite Rapids) | Ubuntu 24.04, GCC (zero PGO, CI) | H.264 QPel16 **`1.56x–2.43x`**, H.264 `idct8_dc` **`2.04x`**, H.264 10b Deblock **`1.41x`**, HEVC IDCT **`1.88x–1.99x`**, 4K60 H.264 1T **`+2.1%`** |
+| **Intel Core i7-7800X** (Skylake-X) | Windows 10 x64, MSVC (zero PGO & PGO) | 4K H.264 open **`33.5x`**, 4K10 Lanczos **`5.45x`**, 8K ProRes **`+62.1%`**, 4K DNxHR **`+55.7%`**, 4K H.264 1T zero-PGO **`+7.0%`**, `40/40` `swscale` parity |
+| **Apple M1** (ARM64) | macOS 15, Apple Clang (zero PGO, CI) | ProRes 10-bit NEON **`3.67x`** (`104.9 -> 28.1 ns`), ProRes 12-bit NEON **`2.78x`** (`88.0 -> 31.7 ns`), 3/3 `P010LE`/`P012LE`/`P016LE` SHA-256 exact |
+| **AMD Ryzen / EPYC (Zen 3/4/5) · Intel Raptor/Arrow Lake · Apple M2/M3/M4** | *Open for independent verification!* | [Submit your 1-command replication via GitHub Issue ->](https://github.com/timsoret/deckard-ffmpeg/issues/new?template=benchmark-replication.yml) |
+
 ### Phase 4 Cross-Platform & Codec Highlights (`deckard-9.1-p4`, Verified Real Footage & CI `checkasm`)
 
 All Phase 4 commits (`674eccb29f` -> `cc960e6463`) are verified **3/3 GREEN in CI** across Windows x64, Linux x86_64, and real Apple Silicon (`macos-15` M1) with **bit-exact FNV-64 / SHA-256 parity**:
@@ -173,7 +207,7 @@ All Phase 4 commits (`674eccb29f` -> `cc960e6463`) are verified **3/3 GREEN in C
 
 ## Reproduce on Your Own Machine with the Exact Same Public Real Footage (No Synthetic Files)
 
-**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p4) (or build from source below) and run:
+**Windows x64:** Download the prebuilt Win64 LGPL `.zip` from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p5) (or build from source below) and run:
 
 ```powershell
 # Auto-downloads official BtbN FFmpeg 9.1 (GCC) + SHA-256-verified real 1080p/4K public corpus
@@ -194,6 +228,15 @@ bash bench/run_public_bench.sh ./build
 ```
 
 ---
+
+## Evaluating `deckard-ffmpeg` in Professional Applications
+
+`deckard-ffmpeg` is **strictly LGPL-2.1+** (`--disable-gpl`), preserves **100% drop-in ABI compatibility** with upstream FFmpeg `9.1` (`avcodec-63`, `avformat-63`, `avutil-61`, `swscale-10`, `swresample-7`, `avfilter-12`), and uses **runtime CPUID dispatch only** (zero `/arch:AVX2` or `-mavx2` build flags).
+
+Media players, NLEs, broadcast pipelines, and transcoders (**mpv**, **VLC**, **OBS Studio**, **Jellyfin**, **Blender VSE**, **Kdenlive**, **Shotcut**, **HandBrake**) can evaluate `deckard-ffmpeg` directly:
+- **Linux / macOS:** Build `deckard/9.1` with your standard upstream `./configure` flags — all portable C demux/threading/VP9/HEVC improvements and x86_64 AVX2 / ARM64 NEON SIMD activate automatically via runtime CPUID.
+- **Windows x64:** Drop the 6 LGPL DLLs from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p5) beside any FFmpeg 9.1-linked binary, or build with your own codec matrix via `scripts/build_win64_msvc.ps1`.
+- **Upstreaming:** Prefer cherry-picking individual fixes into upstream FFmpeg? See [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) for our 5 standalone, `checkasm`-verified patches tested clean against upstream `release/9.1`.
 
 ## Building & Staying Synced with Upstream
 

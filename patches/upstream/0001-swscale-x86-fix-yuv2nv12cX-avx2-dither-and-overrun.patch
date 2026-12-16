@@ -1,4 +1,4 @@
-﻿From 9f24bd08bd9d82393f3c36769e106292e61ab634 Mon Sep 17 00:00:00 2001
+From 9f24bd08bd9d82393f3c36769e106292e61ab634 Mon Sep 17 00:00:00 2001
 From: timsoret <tim@oddtales.net>
 Date: Mon, 14 Dec 2026 11:26:51 +0000
 Subject: [PATCH] swscale/x86: fix AVX2 yuv2nv{12,21}cX dither/overrun and

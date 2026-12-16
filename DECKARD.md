@@ -24,7 +24,7 @@ This repository contains the customized FFmpeg source code (`deckard-ffmpeg`, br
 
 ---
 
-## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p4`)
+## Complete Patch Stack (`release/9.1` -> `deckard-9.1-p5`)
 
 All modifications are isolated as clean, atomic, upstreamable commits with zero public ABI breaks, zero GPL code, and runtime CPUID dispatch (zero global `/arch:AVX2`):
 
@@ -65,6 +65,10 @@ All modifications are isolated as clean, atomic, upstreamable commits with zero 
 28. **`8f98b7baed` — `vp9/d3d11va: gate Vulkan-only CBS parsing, fast-skip show_existing_frame, and user-mode D3D11VA lock`:** Lazily initializes and invokes `ff_cbs_read_packet` in `libavcodec/vp9.c` only when Vulkan hwaccel is active (eliminating redundant bitstream re-parsing and refstruct allocations on 100% of SW/D3D11VA/DXVA2/VAAPI/VideoToolbox VP9 frames), fast-skips `show_existing_frame` await/output under `AVDISCARD_NONREF`, replaces the default D3D11VA kernel `CreateMutex` lock with a user-mode recursive `CRITICAL_SECTION` (spin count `4000`) + cached staging `D3D11_TEXTURE2D_DESC`, and prunes unused software `aac`/`mpeg4` encoders from Win64 builds (`-377 KB`).
 29. **`037a1aa19c` — `x86/dnxhd: add 256-bit dual-block AVX2 simple_idct{10,12}_put2 and fused AC decode`:** Adds `ff_simple_idct{10,12}_put2_avx2` in `libavcodec/x86/simple_idct10.asm` (two 8x8 blocks simultaneously in 256-bit YMM, half the even-butterfly multiplies, fused block zeroing on exit) plus 11-bit AC/run VLC tables and branchless precomputed per-qscale dequant addends in `libavcodec/dnxhddec.c` — delivering `+12.6%` 1T / `+55.7%` MT (`265.9 fps`) on 4K DNxHR HQX 10-bit and `+19.4%` 1T / `+35.6%` MT (`176.3 fps`) on 4K DNxHR 4:4:4 10-bit vs BtbN GCC 16.2.0.
 30. **`cc960e6463` — `vp9: prevent MSVC PGO stack overflow and shrink avcodec binary by 294 KB`:** Marks `mc_{luma,chroma}_{unscaled,scaled}` in `libavcodec/vp9recon.c` `av_noinline` and hoists `uint8_t cache[1024]` in `libavcodec/vp9block.c`, eliminating a 1.01 MB (`0xFD090`) MSVC `/USEPROFILE,AGGRESSIVE` indirect-call devirtualization stack overflow in `inter_pred_8bpp` while cutting **294 KB** of duplicated inline code from `avcodec-63.dll` (total Win64 LGPL DLL footprint down to **`10.11 MiB`**, `-12.5%` vs stock MSVC 9.1).
+
+### Phase 5 (`deckard-9.1-p5`)
+31. **`c6173bd974` — `x86/h264qpel: add 256-bit YMM AVX2 8-bit/10-bit qpel16 and fused qpel8_v_l2`:** Adds 64 runtime-dispatched AVX2 H.264 motion-compensation kernels (all 30 8-bit `qpel16` + all 30 10-bit `qpel16` `mc01..mc33` in 256-bit YMM, plus 4 pure-XMM VEX fused `qpel8_v_lowpass_l2` `mc01/03` eliminating stack temp round-trips). Verified bit-exact in unmodified Linux x86_64 GCC `checkasm --test=h264qpel --bench` (Intel Xeon 6975P-C, zero PGO) at **`1.56x–1.99x`** (8-bit) and **`1.93x–2.43x`** (10-bit) faster than upstream hand-written SSSE3/SSE2 assembly (`mc00_10` and 2-row-packed `qpel8_h/hv2` were empirically pruned for zero regressions).
+32. **`eaa640b5f0` — `x86/h264dsp: add AVX2 10-bit v_deblock, 10-bit idct8, and 8-bit idct8_dc/add4`:** Adds single-pass 256-bit YMM 10-bit `deblock_v_luma_10_avx2` (`34.2 -> 24.2`, **`1.41x`** vs AVX), zero-stack-spill 256-bit YMM 10-bit `idct8_add_10_avx2` (`67.2 -> 63.1`, **`1.07x`** vs AVX), pure-XMM 8-bit `idct8_dc_add_8_avx2` (`10.2 -> 5.0`, **`2.04x`** vs 1997 MMXEXT), and dual-block 256-bit YMM 8-bit `idct8_add4_8_avx2`. Zero-PGO identical-binary real 4K H.264 8-bit `-threads 1` decode: **`+2.1%`** on Linux GCC Xeon 6975P-C (`jf_4k_avc_40m.mp4`) and **`+7.0%`** on Win64 Intel i7-7800X (100 Mbps 4K H.264), bit-exact SHA-256 parity. See [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) for all 5 standalone upstreamable patches.
 
 ### Build & Profile-Guided Optimization (`scripts/build_win64_msvc.ps1`)
 - Per-DLL `/GENPROFILE:PGD=...` -> multi-workload training -> `/USEPROFILE:PGD=...,AGGRESSIVE`.
