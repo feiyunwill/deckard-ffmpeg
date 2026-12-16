@@ -66,7 +66,12 @@ if (-not (Test-Path (Join-Path $zlibSrc "CMakeLists.txt"))) {
 $dav1dSrc = Join-Path $depsDir "dav1d"
 if (-not (Test-Path (Join-Path $dav1dSrc "meson.build"))) {
     & git clone https://code.videolan.org/videolan/dav1d.git $dav1dSrc
-    if ($LASTEXITCODE -ne 0) { throw "Failed to clone dav1d" }
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path $dav1dSrc) { Remove-Item -LiteralPath $dav1dSrc -Recurse -Force }
+        Write-Host "code.videolan.org unavailable; falling back to official GitHub mirror..."
+        & git clone https://github.com/videolan/dav1d.git $dav1dSrc
+        if ($LASTEXITCODE -ne 0) { throw "Failed to clone dav1d" }
+    }
     & git -C $dav1dSrc checkout 12da134
     if ($LASTEXITCODE -ne 0) { throw "Failed to checkout pinned dav1d 12da134" }
 }

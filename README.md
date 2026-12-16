@@ -161,10 +161,15 @@ Upgrading 2001 SSE2 or 2006 SSSE3 to 256-bit AVX2 widens register throughput —
 | **VP9 8-bit** `vp9_put_8tap_smooth_32v_8bpp` / `32hv_8bpp` | `223.3` / `478.2` | **`173.8`** / **`381.9`** | **`1.28x`** / **`1.25x`** | 2-row sliding-pair V solving Ronald's `; FIXME maybe reuse loads` (8× fewer L1D reads) |
 | **VP9 10/12-bit** `vp9_put_8tap_smooth_32v_10bpp` / `32v_12bpp` | `490.3` / `486.5` | **`415.8`** / **`414.4`** | **`1.18x`** / **`1.17x`** | 2-row interleaved 16bpp sliding window in 16 YMMs (`1.11x–1.18x` across all 10/12b V) |
 
-**Zero-PGO, Identical-Compiler End-to-End Real 4K60 HEVC Decode on Linux GCC (`ubuntu-24.04` CI, Intel Xeon 6975P-C, Upstream `0cad0744d7` vs `deckard-9.1-p7`, `-threads 1`, 5-run interleaved median):**
-- **4K60 HEVC 10-bit HDR10 (40 Mbps, pure AVX2):** Upstream `3.403s (52.89 fps)` -> Deckard **`3.339s (53.91 fps)` = `+1.93%`**, bit-exact SHA-256 (`5e6107d268bf0265`).
-- **4K60 HEVC 8-bit (40 Mbps, pure AVX2 `-cpuflags -avx512`):** Upstream `3.509s (51.30 fps)` -> Deckard **`3.464s (51.96 fps)` = `+1.29%`**, bit-exact SHA-256 (`57590ae6f3f6b6a9`).
-- *(On Linux GCC, upstream already uses x86 GNU inline CABAC assembly, so both real-footage gains come purely from Deckard's AVX2 SIMD + algorithmic improvements with zero PGO and zero LTO.)*
+**Zero-PGO, Identical-Compiler End-to-End Real 4K60 HEVC Decode on Linux GCC (`ubuntu-24.04` CI, Upstream `0cad0744d7` vs `deckard-9.1-p7`, `-threads 1`, 5-run interleaved median):**
+- **AMD EPYC 7763 (Zen 3, Linux GCC, zero PGO):**
+  - **4K60 HEVC 10-bit HDR10 (40 Mbps, pure AVX2):** Upstream `4.479s (40.19 fps)` -> Deckard **`4.347s (41.41 fps)` = `+3.02%`**, bit-exact SHA-256 (`5e6107d268bf0265`).
+  - **4K60 HEVC 8-bit (40 Mbps, pure AVX2 `-cpuflags -avx512`):** Upstream `4.489s (40.10 fps)` -> Deckard **`4.382s (41.08 fps)` = `+2.45%`**, bit-exact SHA-256 (`57590ae6f3f6b6a9`).
+  - **Same-ISA AVX2-vs-AVX2 peaks on AMD Zen 3:** `vvc_sao_band_64_8` **`3.47x`**, `hevc_sao_band_64_8` **`3.46x`**, `put_hevc_qpel_bi_h32_8` **`1.76x`**, `epel_bi_h32_8` **`1.73x`**, `epel_bi_v32_8` **`1.67x`**, `epel_bi_h16_10` **`1.48x`**, `vvc_alf` 24/24 kernels **`1.24x–1.31x`**, `vp9dsp` **`1.12x–1.17x`**.
+- **Intel Xeon 6975P-C (Granite Rapids, Linux GCC, zero PGO):**
+  - **4K60 HEVC 10-bit HDR10 (40 Mbps, pure AVX2):** Upstream `3.403s (52.89 fps)` -> Deckard **`3.339s (53.91 fps)` = `+1.93%`**, bit-exact SHA-256 (`5e6107d268bf0265`).
+  - **4K60 HEVC 8-bit (40 Mbps, pure AVX2 `-cpuflags -avx512`):** Upstream `3.509s (51.30 fps)` -> Deckard **`3.464s (51.96 fps)` = `+1.29%`**, bit-exact SHA-256 (`57590ae6f3f6b6a9`).
+- *(On Linux GCC, upstream already uses x86 GNU inline CABAC assembly, so all four real-footage wins across both AMD Zen 3 and Intel Granite Rapids come purely from Deckard's AVX2 SIMD + algorithmic improvements with zero PGO and zero LTO.)*
 
 ### Phase 5 — Zero-PGO, Identical-Compiler Hot-Codec Assembly Proof (`deckard-9.1-p5`, H.264 & HEVC)
 
@@ -195,9 +200,10 @@ To separate **pure algorithmic & hand-written SIMD gains** from compiler/PGO tun
 | CPU / Microarchitecture | OS & Compiler (Build Mode) | Verified Highlights (Bit-Exact Parity) |
 |---|---|---|
 | **Intel Xeon 6975P-C** (Granite Rapids) | Ubuntu 24.04, GCC (zero PGO, CI) | **Same-ISA AVX2-vs-AVX2:** HEVC/VVC SAO **`1.19x–3.74x`**, 2024 VVC ALF **`1.25x–1.36x`**, HEVC MC **`1.25x–1.48x`**, VP9 MC **`1.16x–1.29x`**, 4K HEVC HDR10/8b 1T **`+1.93%`/`+1.29%`**; plus H.264 QPel16 **`1.56x–2.43x`**, HEVC IDCT **`1.88x–1.99x`** |
-| **Intel Core i7-7800X** (Skylake-X) | Windows 10 x64, MSVC (zero PGO & PGO) | **Same-ISA AVX2-vs-AVX2:** SAO **`3.78x`**, VVC ALF **`1.66x`**, HEVC MC **`1.57x`**, VP9 MC **`1.23x`**; plus 4K H.264 open **`33.5x`**, 4K10 Lanczos **`5.45x`**, 8K ProRes **`+62.1%`**, 4K DNxHR **`+55.7%`**, `40/40` `swscale` parity |
+| **AMD EPYC 7763** (Zen 3) | Ubuntu 24.04, GCC (zero PGO, CI) | **Same-ISA AVX2-vs-AVX2:** HEVC/VVC SAO **`3.46x–3.47x`**, 2024 VVC ALF **`1.24x–1.31x`**, HEVC MC **`1.48x–1.76x`**, VP9 MC **`1.12x–1.17x`**, 4K HEVC HDR10/8b 1T **`+3.02%`/`+2.45%`**; plus H.264 10b QPel16 **`2.53x–3.28x`**, 4K H.264 1T **`+1.09%`** |
+| **Intel Core i7-7800X** (Skylake-X) | Windows 10 x64, MSVC (zero PGO & PGO) | **Same-ISA AVX2-vs-AVX2:** SAO **`3.78x`**, VVC ALF **`1.66x`**, HEVC MC **`1.57x`**, VP9 MC **`1.23x`**; 4K HEVC HDR10/8b 1T CPU **`+8.7%`/`+7.8%`** vs BtbN; 4K H.264 open **`33.5x`**, 4K10 Lanczos **`5.45x`**, 8K ProRes **`+62.1%`**, `40/40` `swscale` parity |
 | **Apple M1** (ARM64) | macOS 15, Apple Clang (zero PGO, CI) | ProRes 10-bit NEON **`3.67x`** (`104.9 -> 28.1 ns`), ProRes 12-bit NEON **`2.78x`** (`88.0 -> 31.7 ns`), 3/3 `P010LE`/`P012LE`/`P016LE` SHA-256 exact |
-| **AMD Ryzen / EPYC (Zen 3/4/5) · Intel Raptor/Arrow Lake · Apple M2/M3/M4** | *Open for independent verification!* | [Submit your 1-command replication via GitHub Issue ->](https://github.com/timsoret/deckard-ffmpeg/issues/new?template=benchmark-replication.yml) |
+| **AMD Zen 4/5 · Intel Raptor/Arrow Lake · Apple M2/M3/M4** | *Open for independent verification!* | [Submit your 1-command replication via GitHub Issue ->](https://github.com/timsoret/deckard-ffmpeg/issues/new?template=benchmark-replication.yml) |
 
 ### Phase 4 Cross-Platform & Codec Highlights (`deckard-9.1-p4`, Verified Real Footage & CI `checkasm`)
 
