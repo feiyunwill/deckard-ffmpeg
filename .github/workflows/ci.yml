@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev
       - name: Configure LGPL-2.1+ shared build
@@ -29,11 +31,11 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vp8,vp9,av1,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,aac,mp3,opus,vorbis,flac,pcm_s16le \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,aac,mp3,opus,vorbis,flac,pcm_s16le \
             --enable-encoder=rawvideo,prores_ks,pcm_s16le \
             --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav \
             --enable-muxer=mp4,mov,matroska,rawvideo,null \
-            --enable-parser=h264,hevc,vp9,av1,aac,opus \
+            --enable-parser=h264,hevc,vvc,vp9,av1,aac,opus \
             --enable-filter=scale,format,null,anull
       - name: Build FFmpeg & checkasm
         run: make -C build -j$(nproc) ffmpeg ffprobe tests/checkasm/checkasm
@@ -73,6 +75,103 @@ jobs:
           print(f"No-AVX2={m0:.3f}s ({240/m0:.1f} fps) vs AVX2={m1:.3f}s ({240/m1:.1f} fps) delta={((m0/m1)-1)*100:+.2f}%")
           ')
           echo "::notice title=Linux GCC Zero-PGO 4K60 H.264 1T ($CPU_MODEL)::$RES (240 frames, 5-run interleaved median, SHA256=${H1}==${H2})"
+      - name: Same-ISA AVX2-vs-AVX2 Controlled A/B Proof (Upstream 0cad0744d7 vs Deckard, Zero PGO)
+        run: |
+          CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
+          git fetch --depth=1 origin release/9.1
+          git worktree add --detach /tmp/upstream-9.1 FETCH_HEAD
+          mkdir -p /tmp/upstream-9.1/build && (
+            cd /tmp/upstream-9.1/build
+            ../configure \
+              --enable-shared --disable-static --disable-debug --disable-doc \
+              --disable-avdevice --disable-network --disable-everything \
+              --enable-ffmpeg --enable-avcodec --enable-avformat --enable-avutil \
+              --enable-swscale --enable-swresample --enable-avfilter \
+              --enable-zlib --enable-protocol=file,pipe \
+              --enable-decoder=h264,hevc,vvc,vp9 \
+              --enable-encoder=rawvideo \
+              --enable-demuxer=mov,matroska \
+              --enable-muxer=rawvideo,null \
+              --enable-parser=h264,hevc,vvc,vp9 \
+              --enable-filter=null
+            make -j$(nproc) ffmpeg tests/checkasm/checkasm
+          )
+          python3 - << 'PYEOF'
+          import subprocess, re, statistics
+
+          UP = "/tmp/upstream-9.1/build/tests/checkasm/checkasm"
+          DK = "./build/tests/checkasm/checkasm"
+
+          suites = [
+              ("hevc_sao", None, r"hevc_sao_(band|edge)_(16|32|48|64)_(8|10|12)_avx2$"),
+              ("vvc_sao",  None, r"vvc_sao_(band|edge)_(64|128)_(8|10|12)_avx2$"),
+              ("vvc_alf",  "*alf_filter*", r"vvc_alf_filter_(luma|chroma)_(16x16|32x32|64x64|128x128)_(8|10|12)_avx2$"),
+              ("hevc_pel", "*32_8", r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)32_8_avx2$"),
+              ("hevc_pel", "*16_10", r"put_hevc_(qpel|epel)_(|uni_|bi_)(h|v|hv)16_10_avx2$"),
+              ("vp9dsp",   "*8tap_smooth_32*", r"vp9_(put|avg)_8tap_smooth_32(h|v|hv)_(8|10|12)bpp_avx2$"),
+              ("vp9dsp",   "*8tap_smooth_64*", r"vp9_(put|avg)_8tap_smooth_64(h|v|hv)_(8|10|12)bpp_avx2$"),
+          ]
+
+          def run_bench(exe, test, fn_pat):
+              cmd = [exe, f"--test={test}", "--affinity=0", "--bench"]
+              if fn_pat:
+                  cmd.append(f"--function={fn_pat}")
+              out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+              res = {}
+              for line in out.splitlines():
+                  m = re.match(r"^\s*(\S+):\s+([0-9]+\.[0-9]+)", line)
+                  if m:
+                      res[m.group(1)] = float(m.group(2))
+              return res
+
+          summary_lines = []
+          for test, fn_pat, regex in suites:
+              up_runs, dk_runs = [], []
+              for _ in range(3):
+                  up_runs.append(run_bench(UP, test, fn_pat))
+                  dk_runs.append(run_bench(DK, test, fn_pat))
+              keys = sorted(k for k in up_runs[0] if re.search(regex, k) and k in dk_runs[0])
+              print(f"\n=== Same-ISA AVX2-vs-AVX2: {test} ({fn_pat or 'all'}) ===")
+              print(f"{'Kernel (Exact Same AVX2 ISA)':<46} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
+              print("-" * 78)
+              best_k, best_sp = "", 0.0
+              for k in keys:
+                  u = statistics.median(r[k] for r in up_runs)
+                  d = statistics.median(r[k] for r in dk_runs)
+                  sp = u / d if d > 0 else 0.0
+                  print(f"{k:<46} {u:10.1f} {d:10.1f} {sp:8.2f}x")
+                  if sp > best_sp:
+                      best_sp, best_k = sp, k
+              if best_k:
+                  summary_lines.append(f"{best_k}={best_sp:.2f}x")
+          print("::notice title=Same-ISA AVX2-vs-AVX2 Peak Wins (Linux GCC Zero-PGO)::" + " | ".join(summary_lines))
+          PYEOF
+          # Real-footage 4K HEVC 10-bit HDR10 & 8-bit 1T Zero-PGO Upstream-vs-Deckard decode benchmark
+          curl -fsSL -o /tmp/jf_4k_hevc_hdr10.mp4 "https://repo.jellyfin.org/test-videos/HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4"
+          curl -fsSL -o /tmp/jf_4k_hevc_8bit.mp4 "https://repo.jellyfin.org/test-videos/SDR/HEVC%208bit/Test%20Jellyfin%204K%20HEVC%208bit%2040M.mp4"
+          python3 - << 'PYEOF'
+          import subprocess, time, os, hashlib, statistics
+
+          env_up = dict(os.environ, LD_LIBRARY_PATH="/tmp/upstream-9.1/build/libavcodec:/tmp/upstream-9.1/build/libavformat:/tmp/upstream-9.1/build/libavutil:/tmp/upstream-9.1/build/libswscale:/tmp/upstream-9.1/build/libswresample:/tmp/upstream-9.1/build/libavfilter")
+          env_dk = dict(os.environ, LD_LIBRARY_PATH="build/libavcodec:build/libavformat:build/libavutil:build/libswscale:build/libswresample:build/libavfilter")
+
+          for label, path, extra in [
+              ("4K HEVC 10-bit HDR10 1T (Pure AVX2)", "/tmp/jf_4k_hevc_hdr10.mp4", []),
+              ("4K HEVC 8-bit 1T (Pure AVX2 -cpuflags -avx512)", "/tmp/jf_4k_hevc_8bit.mp4", ["-cpuflags", "-avx512"]),
+          ]:
+              h_up = hashlib.sha256(subprocess.check_output(["/tmp/upstream-9.1/build/ffmpeg", "-v", "error"] + extra + ["-threads", "1", "-i", path, "-frames:v", "16", "-f", "rawvideo", "-"], env=env_up)).hexdigest()[:16]
+              h_dk = hashlib.sha256(subprocess.check_output(["./build/ffmpeg", "-v", "error"] + extra + ["-threads", "1", "-i", path, "-frames:v", "16", "-f", "rawvideo", "-"], env=env_dk)).hexdigest()[:16]
+              assert h_up == h_dk, f"SHA256 MISMATCH on {label}: {h_up} != {h_dk}"
+              t_up, t_dk = [], []
+              for _ in range(5):
+                  t0 = time.perf_counter(); subprocess.check_call(["/tmp/upstream-9.1/build/ffmpeg", "-v", "error"] + extra + ["-threads", "1", "-i", path, "-frames:v", "180", "-c:v", "rawvideo", "-f", "null", "-"], env=env_up); t_up.append(time.perf_counter()-t0)
+                  t0 = time.perf_counter(); subprocess.check_call(["./build/ffmpeg", "-v", "error"] + extra + ["-threads", "1", "-i", path, "-frames:v", "180", "-c:v", "rawvideo", "-f", "null", "-"], env=env_dk); t_dk.append(time.perf_counter()-t0)
+              m0, m1 = statistics.median(t_up), statistics.median(t_dk)
+              msg = f"Upstream9.1={m0:.3f}s ({180/m0:.2f} fps) vs Deckard={m1:.3f}s ({180/m1:.2f} fps) delta={((m0/m1)-1)*100:+.2f}% (180 frames, 5-run interleaved median, SHA256={h_up}=={h_dk})"
+              print(f"{label}: {msg}")
+              print(f"::notice title=Linux GCC Zero-PGO {label}::{msg}")
+          PYEOF
+          git worktree remove --force /tmp/upstream-9.1
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity
         run: |
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
