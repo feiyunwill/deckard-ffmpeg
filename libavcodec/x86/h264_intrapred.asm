@@ -199,36 +199,32 @@ cglobal pred16x16_tm_vp8_8, 2,6,6
     RET
 
 %if HAVE_AVX2_EXTERNAL
-INIT_YMM avx2
-cglobal pred16x16_tm_vp8_8, 2, 4, 5, dst, stride, stride3, iteration
+INIT_XMM avx2
+cglobal pred16x16_tm_vp8_8, 2, 4, 6, dst, stride, stride3, iteration
     sub                       dstq, strideq
-    pmovzxbw                    m0, [dstq]
-    vpbroadcastb               xm1, [r0-1]
-    pmovzxbw                    m1, xm1
-    psubw                       m0, m1
+    mova                        m0, [dstq]
+    vpbroadcastb                m1, [dstq-1]
+    psubusb                     m2, m0, m1
+    psubusb                     m1, m1, m0
     mov                 iterationd, 4
     lea                   stride3q, [strideq*3]
 .loop:
-    vpbroadcastb               xm1, [dstq+strideq*1-1]
-    vpbroadcastb               xm2, [dstq+strideq*2-1]
-    vpbroadcastb               xm3, [dstq+stride3q-1]
-    vpbroadcastb               xm4, [dstq+strideq*4-1]
-    pmovzxbw                    m1, xm1
-    pmovzxbw                    m2, xm2
-    pmovzxbw                    m3, xm3
-    pmovzxbw                    m4, xm4
-    paddw                       m1, m0
-    paddw                       m2, m0
-    paddw                       m3, m0
-    paddw                       m4, m0
-    vpackuswb                   m1, m1, m2
-    vpackuswb                   m3, m3, m4
-    vpermq                      m1, m1, q3120
-    vpermq                      m3, m3, q3120
-    movdqa        [dstq+strideq*1], xm1
-    vextracti128  [dstq+strideq*2], m1, 1
-    movdqa       [dstq+stride3q*1], xm3
-    vextracti128  [dstq+strideq*4], m3, 1
+    vpbroadcastb                m0, [dstq+strideq*1-1]
+    vpbroadcastb                m3, [dstq+strideq*2-1]
+    vpbroadcastb                m4, [dstq+stride3q-1]
+    vpbroadcastb                m5, [dstq+strideq*4-1]
+    paddusb                     m0, m2
+    paddusb                     m3, m2
+    paddusb                     m4, m2
+    paddusb                     m5, m2
+    psubusb                     m0, m1
+    psubusb                     m3, m1
+    psubusb                     m4, m1
+    psubusb                     m5, m1
+    mova          [dstq+strideq*1], m0
+    mova          [dstq+strideq*2], m3
+    mova         [dstq+stride3q*1], m4
+    mova          [dstq+strideq*4], m5
     lea                       dstq, [dstq+strideq*4]
     dec                 iterationd
     jg .loop
