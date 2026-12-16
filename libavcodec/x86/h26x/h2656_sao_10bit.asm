@@ -28,6 +28,12 @@ SECTION_RODATA 32
 pw_m2:     times 16 dw -2
 pw_mask10: times 16 dw 0x03FF
 pw_mask12: times 16 dw 0x0FFF
+pw_3e:     times 16 dw 0x003E
+pw_7978:   times 16 dw 0x7978
+pw_0200:   times 16 dw 0x0200
+pw_0504:   times 16 dw 0x0504
+pb_dup_lo: times 2 db 0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14
+pb_dup_hi: times 2 db 1, 1, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13, 15, 15
 pb_eo:              db -1, 0, 1, 0, 0, -1, 0, 1, -1, -1, 1, 1, 1, -1, -1, 1
 cextern pw_m1
 cextern pw_1
@@ -40,6 +46,35 @@ SECTION .text
 ;******************************************************************************
 
 %macro H2656_SAO_BAND_FILTER_INIT 1
+%if cpuflag(avx2)
+    and            leftd, 31
+    shl            leftd, %1 - 5
+    movd             xm0, leftd
+    vpbroadcastw      m0, xm0
+%if ARCH_X86_64
+    mova              m1, [pw_3e]
+    mova              m2, [pw_7978]
+    movq             xm3, [offsetq + 2]
+    pslldq           xm3, 8
+%if mmsize > 16
+    vinserti128       m3, m3, xm3, 1
+%endif
+    pxor              m4, m4
+    mova              m5, [pw_mask %+ %1]
+    mova              m8, [pb_dup_lo]
+%else ; ARCH_X86_32
+    mova              m1, [pw_7978]
+    movq             xm2, [offsetq + 2]
+    pslldq           xm2, 8
+%if mmsize > 16
+    vinserti128       m2, m2, xm2, 1
+%endif
+    pxor              m3, m3
+    mova              m4, [pw_mask %+ %1]
+%endif ; ARCH
+DEFINE_ARGS dst, src, dststride, srcstride, offset, height
+    mov          heightd, r7m
+%else
     and            leftq, 31
     movd             xm0, leftd
     add            leftq, 1
@@ -90,17 +125,52 @@ SECTION .text
 %endif ; ARCH
 DEFINE_ARGS dst, src, dststride, srcstride, offset, height
     mov          heightd, r7m
+%endif
 %endmacro
 
 ;void ff_{hevc, vvc}_sao_band_filter_<width>_<depth>_<opt>(uint8_t *_dst, const uint8_t *_src, ptrdiff_t _stride_dst, ptrdiff_t _stride_src,
 ;                                                   int16_t *sao_offset_val, int sao_left_class, int width, int height);
 %macro H2656_SAO_BAND_FILTER 4
+%if cpuflag(avx2)
+cglobal %1_sao_band_filter_%3_%2, 6, 6, 8 + ARCH_X86_64, dst, src, dststride, srcstride, offset, left
+%else
 cglobal %1_sao_band_filter_%3_%2, 6, 6, 15, 7*mmsize*ARCH_X86_32, dst, src, dststride, srcstride, offset, left
+%endif
     H2656_SAO_BAND_FILTER_INIT %2
 
 align 16
 .loop:
 
+%if cpuflag(avx2)
+%assign i 0
+%rep %4
+%if ARCH_X86_64
+    mova              m6, [srcq + i]
+    psubw             m7, m6, m0
+    psrlw             m7, %2 - 6
+    pand              m7, m1
+    pshufb            m7, m8
+    paddb             m7, m2
+    pshufb            m7, m3, m7
+    paddw             m6, m7
+    CLIPW             m6, m4, m5
+    mova      [dstq + i], m6
+%else
+    mova              m5, [srcq + i]
+    psubw             m6, m5, m0
+    psrlw             m6, %2 - 6
+    pand              m6, [pw_3e]
+    psllw             m7, m6, 8
+    por               m6, m7
+    paddb             m6, m1
+    pshufb            m6, m2, m6
+    paddw             m5, m6
+    CLIPW             m5, m3, m4
+    mova      [dstq + i], m5
+%endif
+%assign i i+mmsize
+%endrep
+%else
 %assign i 0
 %assign j 0
 %rep %4
@@ -140,6 +210,7 @@ align 16
 %assign i i+mmsize
 %assign j j+1
 %endrep
+%endif
 
     add             dstq, dststrideq
     add             srcq, srcstrideq
@@ -186,6 +257,77 @@ align 16
 ;void ff_{hevc, vvc}_sao_edge_filter_<width>_<depth>_<opt>(uint8_t *_dst, uint8_t *_src, ptrdiff_t stride_dst, int16_t *sao_offset_val,
 ;                                                   int eo, int width, int height);
 %macro H2656_SAO_EDGE_FILTER 4
+%if cpuflag(avx2)
+%if ARCH_X86_64
+cglobal %1_sao_edge_filter_%3_%2, 4, 9, 9, dst, src, dststride, offset, eo, a_stride, b_stride, height, tmp
+%define tmp2q heightq
+    H2656_SAO_EDGE_FILTER_INIT
+    mov          heightd, r6m
+    add        a_strideq, a_strideq
+    add        b_strideq, b_strideq
+%else ; ARCH_X86_32
+cglobal %1_sao_edge_filter_%3_%2, 1, 6, 8, dst, src, dststride, a_stride, b_stride, height
+%define eoq   srcq
+%define tmpq  heightq
+%define tmp2q dststrideq
+%define offsetq heightq
+    H2656_SAO_EDGE_FILTER_INIT
+    mov             srcq, srcm
+    mov          offsetq, r3m
+    mov       dststrideq, dststridem
+    add        a_strideq, a_strideq
+    add        b_strideq, b_strideq
+%endif ; ARCH
+
+    pxor              m0, m0
+    movq             xm4, [offsetq + 0]
+    pinsrw           xm4, word [offsetq + 8], 4
+    pshuflw          xm4, xm4, q3021
+%if mmsize > 16
+    vinserti128       m4, m4, xm4, 1
+%endif
+    mova              m5, [pw_mask %+ %2]
+    mova              m6, [pw_0200]
+    mova              m7, [pw_0504]
+%if ARCH_X86_64
+    mova              m8, [pb_dup_hi]
+%else
+    mov          heightd, r6m
+%endif
+
+align 16
+.loop:
+
+%assign i 0
+%rep %4
+    mova              m1, [srcq + i]
+    movu              m2, [srcq + a_strideq + i]
+    movu              m3, [srcq + b_strideq + i]
+    psubw             m2, m1, m2
+    psubw             m3, m1, m3
+    psignw            m2, m6, m2
+    psignw            m3, m6, m3
+    paddw             m2, m3
+%if ARCH_X86_64
+    pshufb            m2, m8
+%else
+    psrlw             m3, m2, 8
+    por               m2, m3
+%endif
+    paddb             m2, m7
+    pshufb            m2, m4, m2
+    paddw             m1, m2
+    CLIPW             m1, m0, m5
+    mova      [dstq + i], m1
+%assign i i+mmsize
+%endrep
+
+    add             dstq, dststrideq
+    add             srcq, EDGE_SRCSTRIDE
+    dec          heightd
+    jg .loop
+    RET
+%else
 %if ARCH_X86_64
 cglobal %1_sao_edge_filter_%3_%2, 4, 9, 16, dst, src, dststride, offset, eo, a_stride, b_stride, height, tmp
 %define tmp2q heightq
@@ -298,4 +440,5 @@ align 16
     dec          heightd
     jg .loop
     RET
+%endif
 %endmacro

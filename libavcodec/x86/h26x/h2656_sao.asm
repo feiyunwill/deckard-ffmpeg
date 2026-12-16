@@ -26,6 +26,9 @@
 SECTION_RODATA 32
 
 pb_edge_shuffle: times 2 db 1, 2, 0, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+pb_band_shuffle: times 2 db -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 3
+pb_31:           times 32 db 31
+pb_124:          times 32 db 124
 pb_eo:                   db -1, 0, 1, 0, 0, -1, 0, 1, -1, -1, 1, 1, 1, -1, -1, 1
 cextern pb_1
 cextern pb_2
@@ -37,6 +40,25 @@ SECTION .text
 ;******************************************************************************
 
 %macro H2656_SAO_BAND_FILTER_INIT 0
+%if cpuflag(avx2)
+    shl            leftd, 3
+    movd             xm0, leftd
+    vpbroadcastb      m0, xm0
+    mova              m1, [pb_31]
+    mova              m2, [pb_124]
+    movq             xm3, [offsetq + 2]
+    packsswb         xm3, xm3
+    pshufb           xm3, [pb_band_shuffle]
+%if mmsize > 16
+    vinserti128       m3, m3, xm3, 1
+%endif
+    pxor              m5, m5
+    pminsb            m4, m3, m5
+    pmaxsb            m3, m3, m5
+    psubb             m4, m5, m4
+DEFINE_ARGS dst, src, dststride, srcstride, offset, height
+    mov          heightd, r7m
+%else
     and            leftq, 31
     movd             xm0, leftd
     add            leftq, 1
@@ -86,6 +108,18 @@ SECTION .text
 %endif ; ARCH
 DEFINE_ARGS dst, src, dststride, srcstride, offset, height
     mov          heightd, r7m
+%endif
+%endmacro
+
+%macro H2656_SAO_BAND_8_AVX2_COMPUTE 0
+    psubb             m6, m5, m0
+    psrlw             m6, 3
+    pand              m6, m1
+    paddb             m6, m2
+    pshufb            m7, m3, m6
+    pshufb            m6, m4, m6
+    paddusb           m5, m7
+    psubusb           m5, m6
 %endmacro
 
 %macro H2656_SAO_BAND_FILTER_COMPUTE 2
@@ -122,11 +156,38 @@ DEFINE_ARGS dst, src, dststride, srcstride, offset, height
 ;void ff_{hevc, vvc}_sao_band_filter_<width>_8_<opt>(uint8_t *_dst, const uint8_t *_src, ptrdiff_t _stride_dst, ptrdiff_t _stride_src,
 ;                                             int16_t *sao_offset_val, int sao_left_class, int width, int height);
 %macro H2656_SAO_BAND_FILTER 3
+%if cpuflag(avx2)
+cglobal %1_sao_band_filter_%2_8, 6, 6, 8, dst, src, dststride, srcstride, offset, left
+%else
 cglobal %1_sao_band_filter_%2_8, 6, 6, 15, 7*mmsize*ARCH_X86_32, dst, src, dststride, srcstride, offset, left
+%endif
     H2656_SAO_BAND_FILTER_INIT
 
 align 16
 .loop:
+%if cpuflag(avx2)
+%if %2 == 8
+    movq              m5, [srcq]
+    H2656_SAO_BAND_8_AVX2_COMPUTE
+    movq          [dstq], m5
+%endif ; %2 == 8
+
+%assign i 0
+%rep %3
+    mova              m5, [srcq + i]
+    H2656_SAO_BAND_8_AVX2_COMPUTE
+    mova      [dstq + i], m5
+%assign i i+mmsize
+%endrep
+
+%if %2 == 48 || %2 == 80 || %2 == 112
+INIT_XMM cpuname
+    mova              m5, [srcq + i]
+    H2656_SAO_BAND_8_AVX2_COMPUTE
+    mova      [dstq + i], m5
+INIT_YMM cpuname
+%endif ; %2 == 48 || %2 == 80 || %2 == 112
+%else
 %if %2 == 8
     movq              m8, [srcq]
     punpcklbw         m8, m14
@@ -157,10 +218,8 @@ INIT_XMM cpuname
     H2656_SAO_BAND_FILTER_COMPUTE m9, m13
     packuswb          m8, m13
     mova      [dstq + i], m8
-%if cpuflag(avx2)
-INIT_YMM cpuname
-%endif
 %endif ; %2 == 48 || %2 == 80 || %2 == 112
+%endif
 
     add             dstq, dststrideq             ; dst += dststride
     add             srcq, srcstrideq             ; src += srcstride
@@ -207,6 +266,12 @@ INIT_YMM cpuname
     paddb             m4, m6
     paddb             m4, m5
 
+%if cpuflag(avx2)
+    pshufb            m2, m0, m4
+    pshufb            m4, m7, m4
+    paddusb           m3, m1, m2
+    psubusb           m3, m4
+%else
     pshufb            m2, m0, m4
 %if %1 > 8
     punpckhbw         m5, m7, m1
@@ -221,6 +286,7 @@ INIT_YMM cpuname
     punpcklbw         m2, m7
     pmaddubsw         m3, m2
     packuswb          m3, m3
+%endif
 %endif
 %endmacro
 
@@ -245,6 +311,20 @@ cglobal %1_sao_edge_filter_%2_8, 1, 6, 8, dst, src, dststride, a_stride, b_strid
     mov       dststrideq, dststridem
 %endif ; ARCH
 
+%if cpuflag(avx2)
+    movq             xm0, [offsetq]
+    pinsrw           xm0, word [offsetq + 8], 4
+    packsswb         xm0, xm0
+    pshufb           xm0, [pb_edge_shuffle]
+%if mmsize > 16
+    vinserti128       m0, m0, xm0, 1
+%endif
+    pxor              m5, m5
+    pminsb            m7, m0, m5
+    pmaxsb            m0, m0, m5
+    psubb             m7, m5, m7
+    mova              m6, [pb_2]
+%else
 %if mmsize > 16
     vbroadcasti128    m0, [offsetq]
 %else
@@ -255,6 +335,7 @@ cglobal %1_sao_edge_filter_%2_8, 1, 6, 8, dst, src, dststride, a_stride, b_strid
     mova              m7, [pb_1]
     pshufb            m0, m1
     mova              m6, [pb_2]
+%endif
 %if ARCH_X86_32
     mov          heightd, r6m
 %endif
