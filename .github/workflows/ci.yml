@@ -20,7 +20,7 @@ jobs:
         with:
           fetch-depth: 1
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y nasm pkg-config zlib1g-dev meson ninja-build
       - name: Configure LGPL-2.1+ shared build
         run: |
           mkdir -p build && cd build
@@ -32,7 +32,7 @@ jobs:
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-protocol=file,pipe \
             --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,prores,dnxhd,mjpeg,mpeg4,mpeg2video,rawvideo,v210,apv,bitpacked,vc1,aac,mp3,opus,vorbis,flac,pcm_s16le \
-            --enable-encoder=rawvideo,prores_ks,pcm_s16le \
+            --enable-encoder=rawvideo,prores_ks,v210,pcm_s16le \
             --enable-demuxer=mov,matroska,avi,mpegts,rawvideo,wav \
             --enable-muxer=mp4,mov,matroska,rawvideo,null \
             --enable-parser=h264,hevc,vvc,vp9,av1,aac,opus \
@@ -89,7 +89,7 @@ jobs:
               --enable-swscale --enable-swresample --enable-avfilter \
               --enable-zlib --enable-protocol=file,pipe \
               --enable-decoder=h264,hevc,vvc,vp9,apv,bitpacked,vc1 \
-              --enable-encoder=rawvideo \
+              --enable-encoder=rawvideo,v210 \
               --enable-demuxer=mov,matroska \
               --enable-muxer=rawvideo,null \
               --enable-parser=h264,hevc,vvc,vp9 \
@@ -97,8 +97,9 @@ jobs:
             make -j$(nproc) ffmpeg tests/checkasm/checkasm
           )
           echo "=== Linux CI CPU: $CPU_MODEL ==="
-          python3 - << 'PYEOF'
-          import subprocess, re, statistics
+          CPU_MODEL="$CPU_MODEL" python3 - << 'PYEOF'
+          import subprocess, re, statistics, os
+          CPU_MODEL = os.environ.get("CPU_MODEL", "")
 
           UP = "/tmp/upstream-9.1/build/tests/checkasm/checkasm"
           DK = "./build/tests/checkasm/checkasm"
@@ -126,6 +127,11 @@ jobs:
               ("vvc_alf",      "vvc_alf_classify_*", r"vvc_alf_classify_(32x32|64x64|128x128)_(8|10|12)_avx2$"),
               ("vf_gblur",     None,               r"(verti|horiz)_slice_avx(2|512)$"),
               ("vf_blend",     None,               r"^(addition|and|average|darken|difference|extremity|grainextract|grainmerge|hardmix|lighten|multiply|negation|or|phoenix|screen|subtract|xor)(_16)?_avx2$"),
+              # Phase 9 Same-ISA AVX2-vs-AVX2 Flagships (2024-2026 FFmpeg 9.1 assembly)
+              ("vvc_mc",       "dmvr_*",           r"dmvr_(|h_|v_|hv_)(8|10|12)_20x20_avx2$"),
+              ("vvc_mc",       "apply_bdof_*",     r"apply_bdof_(8|10|12)_(8x16|16x8|16x16)_avx2$"),
+              ("sw_ops",       "*read_planar_fh*", r"read_planar_fh_.*_avx2$"),
+              ("v210enc",      None,               r"v210_planar_pack_10_avx2$"),
           ]
 
           def run_bench(exe, test, fn_pat):
@@ -141,6 +147,7 @@ jobs:
               return res
 
           summary_lines = []
+          p9_details = []
           regressions = []
           for test, fn_pat, regex in suites:
               up_runs, dk_runs = [], []
@@ -164,6 +171,11 @@ jobs:
                       best_sp, best_k = sp, k
               if best_k:
                   summary_lines.append(f"{best_k}={best_sp:.2f}x")
+              if (test, fn_pat) in (("vvc_mc", "dmvr_*"), ("vvc_mc", "apply_bdof_*"), ("sw_ops", "*read_planar_fh*"), ("v210enc", None)) and keys:
+                  detail = ", ".join(f"{k}:{statistics.median(r[k] for r in up_runs):.1f}->{statistics.median(r[k] for r in dk_runs):.1f}({statistics.median(r[k] for r in up_runs)/statistics.median(r[k] for r in dk_runs):.2f}x)" for k in keys)
+                  p9_details.append(f"[{test}/{fn_pat or 'all'}] {detail}")
+          if p9_details:
+              print(f"::notice title=P9 FFmpeg Linux GCC ({CPU_MODEL})::" + " || ".join(p9_details))
           print("::notice title=Same-ISA AVX2-vs-AVX2 Peak Wins (Linux GCC Zero-PGO)::" + " | ".join(summary_lines))
           if regressions:
               print("::warning title=Same-ISA Kernels Below 0.98x::" + " | ".join(regressions))
@@ -194,6 +206,126 @@ jobs:
               print(f"::notice title=Linux GCC Zero-PGO {label}::{msg}")
           PYEOF
           git worktree remove --force /tmp/upstream-9.1
+      - name: "Final Boss #1 — libdav1d 1.5.5 x86-64 AVX2 Controlled A/B Proof (Zero PGO)"
+        run: |
+          CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)
+          git clone https://github.com/videolan/dav1d.git /tmp/dav1d-up || git clone https://code.videolan.org/videolan/dav1d.git /tmp/dav1d-up
+          git -C /tmp/dav1d-up checkout 12da134
+          cp -a /tmp/dav1d-up /tmp/dav1d-dk
+          for pf in patches/dav1d/*.patch; do
+            echo "Applying $pf ..."
+            if ! git -C /tmp/dav1d-dk apply "$PWD/$pf" > /tmp/dav1d_apply.log 2>&1; then
+              cat /tmp/dav1d_apply.log
+              echo "::error title=dav1d apply failed ($pf)::$(tail -n 20 /tmp/dav1d_apply.log | tr '\n' ' ')"
+              exit 1
+            fi
+          done
+          meson setup /tmp/dav1d-up/build /tmp/dav1d-up --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=false -Denable_examples=false
+          ninja -C /tmp/dav1d-up/build tests/checkasm
+          meson setup /tmp/dav1d-dk/build /tmp/dav1d-dk --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=false -Denable_examples=false
+          if ! ninja -C /tmp/dav1d-dk/build tests/checkasm > /tmp/dav1d_build.log 2>&1; then
+            tail -n 60 /tmp/dav1d_build.log
+            echo "::error title=dav1d Linux build failed::$(tail -n 25 /tmp/dav1d_build.log | tr '\n' ' ')"
+            exit 1
+          fi
+          # Full 6,013-test checkasm across 3 random seeds!
+          for seed in 1 2 3; do
+            echo "=== dav1d FULL checkasm seed=$seed ==="
+            if ! /tmp/dav1d-dk/build/tests/checkasm $seed > /tmp/dav1d_chk.log 2>&1 || ! grep -q "tests passed" /tmp/dav1d_chk.log; then
+              grep -B2 -A4 -E "FAILED|SIG|crash" /tmp/dav1d_chk.log | head -n 40 || true
+              tail -n 30 /tmp/dav1d_chk.log
+              FAIL_MSG=$(grep -B1 -A2 -E "FAILED|SIG|crash" /tmp/dav1d_chk.log | head -n 20 | tr '\n' ' ')
+              echo "::error title=dav1d Linux checkasm seed=$seed failed::${FAIL_MSG:-$(tail -n 20 /tmp/dav1d_chk.log | tr '\n' ' ')}"
+              exit 1
+            fi
+            tail -n 5 /tmp/dav1d_chk.log
+          done
+          echo "=== libdav1d 1.5.5 x86-64 CI CPU: $CPU_MODEL ==="
+          CPU_MODEL="$CPU_MODEL" python3 - << 'PYEOF'
+          import subprocess, statistics, os
+          CPU_MODEL = os.environ.get("CPU_MODEL", "")
+
+          UP = "/tmp/dav1d-up/build/tests/checkasm"
+          DK = "/tmp/dav1d-dk/build/tests/checkasm"
+
+          suites = [
+              ("mc_8bpc",        "resize*",                 "avx2"),
+              ("mc_16bpc",       "resize*",                 "avx2"),
+              ("lfmask",         "mask_edges_inter_outer*", "avx2"),
+              ("filmgrain_8bpc", "gen_grain*",              "avx2"),
+              ("filmgrain_16bpc","gen_grain*",              "avx2"),
+              ("cdef_16bpc",     "cdef_filter_*",           "avx2"),
+          ]
+
+          def run_dav1d_csv(exe, test, fn_pat, seed=None):
+              cmd = [exe]
+              if seed is not None:
+                  cmd.append(str(seed))
+              cmd += ["--bench", "--csv", "--affinity=0", f"--test={test}"]
+              if fn_pat:
+                  cmd.append(f"--function={fn_pat}")
+              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              if proc.returncode != 0:
+                  print(f"::error title=dav1d bench failed ({test})::{(proc.stderr + ' ' + proc.stdout)[-400:].replace(chr(10), ' ')}")
+                  raise SystemExit(1)
+              res = {}
+              for line in proc.stdout.splitlines():
+                  parts = line.strip().split(",")
+                  if len(parts) >= 5:
+                      try:
+                          val = float(parts[2])
+                          if val > 0:
+                              res[f"{parts[0]}_{parts[1]}"] = val
+                      except ValueError:
+                          pass
+              return res, proc.stdout
+
+          all_details = []
+          regressions = []
+          for test, fn_pat, suf in suites:
+              u_runs, d_runs = [], []
+              raw_sample = ""
+              for i in range(3):
+                  ru, raw_u = run_dav1d_csv(UP, test, fn_pat)
+                  rd, _ = run_dav1d_csv(DK, test, fn_pat)
+                  u_runs.append(ru); d_runs.append(rd)
+                  if i == 0: raw_sample = raw_u
+              keys = sorted(k for k in u_runs[0] if k.endswith(f"_{suf}") and k in d_runs[0])
+              if not keys:
+                  print(f"::warning title=dav1d empty ({test})::{raw_sample[:300].replace(chr(10), ' ')}")
+                  continue
+              print(f"\n=== libdav1d Same-ISA AVX2-vs-AVX2: {test} ===")
+              print(f"{'Kernel (Exact Same ISA)':<42} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
+              print("-" * 74)
+              parts = []
+              for k in keys:
+                  u = statistics.median(r[k] for r in u_runs)
+                  d = statistics.median(r[k] for r in d_runs)
+                  sp = u / d if d > 0 else 0.0
+                  flag = "  <-- CHECK" if sp < 0.98 else ""
+                  print(f"{k:<42} {u:10.1f} {d:10.1f} {sp:8.2f}x{flag}")
+                  parts.append(f"{k}:{u:.1f}->{d:.1f}({sp:.2f}x)")
+                  if sp < 0.98:
+                      regressions.append(f"{test}:{k}={sp:.2f}x")
+              all_details.append(f"[{test}] " + ", ".join(parts))
+
+          # New ISA upgrade: load_tmvs_avx2 vs upstream load_tmvs_sse4 & load_tmvs_c (3 seeds)
+          print("\n=== libdav1d New AVX2 vs Upstream SSE4.1: refmvs load_tmvs ===")
+          tmvs_lines = []
+          for seed in [1, 2, 3]:
+              ru, _ = run_dav1d_csv(UP, "refmvs", "load_tmvs", seed=seed)
+              rd, _ = run_dav1d_csv(DK, "refmvs", "load_tmvs", seed=seed)
+              c_u, sse4_u = ru.get("load_tmvs_c", 0.0), ru.get("load_tmvs_sse4", 0.0)
+              avx2_d = rd.get("load_tmvs_avx2", 0.0)
+              vs_sse4 = sse4_u / avx2_d if avx2_d > 0 else 0.0
+              vs_c = c_u / avx2_d if avx2_d > 0 else 0.0
+              line = f"seed={seed}: C={c_u:.1f} SSE4={sse4_u:.1f} AVX2={avx2_d:.1f} vs_SSE4={vs_sse4:.2f}x vs_C={vs_c:.2f}x"
+              print(line)
+              tmvs_lines.append(line)
+          print(f"::notice title=dav1d x86-64 ({CPU_MODEL}) AVX2 A/B::" + " || ".join(all_details) + " || [refmvs/load_tmvs] " + " | ".join(tmvs_lines))
+          if regressions:
+              print("::warning title=dav1d x86-64 Kernels Below 0.98x::" + " | ".join(regressions))
+          PYEOF
       - name: End-to-end 10-bit swscale C vs SIMD SHA-256 parity
         run: |
           export LD_LIBRARY_PATH=$PWD/build/libavcodec:$PWD/build/libavformat:$PWD/build/libavutil:$PWD/build/libswscale:$PWD/build/libswresample:$PWD/build/libavfilter
@@ -235,12 +367,12 @@ jobs:
             --enable-avcodec --enable-avformat --enable-avutil \
             --enable-swscale --enable-swresample --enable-avfilter \
             --enable-zlib --enable-protocol=file,pipe \
-            --enable-decoder=h264,hevc,vp8,vp9,av1,prores,dnxhd,mjpeg,rawvideo,aac,opus,flac,pcm_s16le \
+            --enable-decoder=h264,hevc,vvc,vp8,vp9,av1,prores,dnxhd,mjpeg,rawvideo,aac,opus,flac,pcm_s16le \
             --enable-encoder=rawvideo,prores_ks \
             --enable-demuxer=mov,matroska,rawvideo \
             --enable-muxer=mp4,mov,matroska,rawvideo,null \
-            --enable-parser=h264,hevc,vp9,av1,aac \
-            --enable-filter=scale,format,null
+            --enable-parser=h264,hevc,vvc,vp9,av1,aac \
+            --enable-filter=scale,format,null,nlmeans
       - name: Build FFmpeg & checkasm on ARM64
         run: |
           if ! make -C build -j$(sysctl -n hw.ncpu) ffmpeg ffprobe tests/checkasm/checkasm > build.log 2>&1; then
@@ -275,6 +407,178 @@ jobs:
               assert c_out == n_out and len(c_out) > 0, f"MISMATCH on {pix}"
               print("PASS ARM64 NEON", pix, hashlib.sha256(n_out).hexdigest()[:16])
           '
+      - name: "Final Boss #2a — FFmpeg 9.1 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
+        run: |
+          CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)
+          echo "=== macOS ARM64 CPU: $CPU_BRAND ==="
+          git fetch --depth=1 origin release/9.1
+          git worktree add --detach /tmp/upstream-9.1 FETCH_HEAD
+          mkdir -p /tmp/upstream-9.1/build && (
+            cd /tmp/upstream-9.1/build
+            ../configure \
+              --enable-shared --disable-static --disable-debug --disable-doc \
+              --disable-avdevice --disable-network --disable-everything \
+              --enable-avcodec --enable-avformat --enable-avutil \
+              --enable-swscale --enable-swresample --enable-avfilter \
+              --enable-zlib --enable-protocol=file,pipe \
+              --enable-decoder=h264,hevc,vvc,prores,rawvideo \
+              --enable-filter=scale,format,null,nlmeans
+            make -j$(sysctl -n hw.ncpu) tests/checkasm/checkasm
+          )
+          CPU_BRAND="$CPU_BRAND" python3 - << 'PYEOF'
+          import subprocess, re, statistics, os
+          CPU_BRAND = os.environ.get("CPU_BRAND", "")
+
+          UP = "/tmp/upstream-9.1/build/tests/checkasm/checkasm"
+          DK = "./build/tests/checkasm/checkasm"
+
+          suites = [
+              ("vf_nlmeans", None, r"(ssd_integral_image|compute_weights_line)_neon$"),
+              ("hevc_sao",   None, r"hevc_sao_(band|edge)_(8|16|32|48|64)_(8|10|12)_neon$"),
+              ("vvc_sao",    None, r"vvc_sao_(band|edge)_(8|16|32|64|128)_(8|10|12)_neon$"),
+              ("vvc_alf",    "vvc_alf_filter_chroma_*", r"vvc_alf_filter_chroma_(4x4|8x8|16x16|32x32|64x64|128x128)_(8|10|12)_neon$"),
+              ("vvc_alf",    "vvc_alf_filter_luma_*",   r"vvc_alf_filter_luma_(8x8|16x16|32x32|64x64|128x128)_(8|10|12)_neon$"),
+          ]
+
+          def run_bench(exe, test, fn_pat):
+              cmd = [exe, f"--test={test}", "--bench"]
+              if fn_pat:
+                  cmd.append(f"--function={fn_pat}")
+              out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+              res = {}
+              for line in out.splitlines():
+                  m = re.match(r"^\s*(\S+):\s+([0-9]+\.[0-9]+)", line)
+                  if m:
+                      res[m.group(1)] = float(m.group(2))
+              return res
+
+          sao_nl_details = []
+          alf_details = []
+          regressions = []
+          for test, fn_pat, regex in suites:
+              u_runs, d_runs = [], []
+              for _ in range(3):
+                  u_runs.append(run_bench(UP, test, fn_pat))
+                  d_runs.append(run_bench(DK, test, fn_pat))
+              keys = sorted(k for k in u_runs[0] if re.search(regex, k) and k in d_runs[0])
+              print(f"\n=== FFmpeg 9.1 ARM64 Same-ISA NEON-vs-NEON: {test} ({fn_pat or 'all'}) ===")
+              print(f"{'Kernel (Exact Same ISA)':<46} {'Upstream':>10} {'Deckard':>10} {'Speedup':>9}")
+              print("-" * 78)
+              parts = []
+              for k in keys:
+                  u = statistics.median(r[k] for r in u_runs)
+                  d = statistics.median(r[k] for r in d_runs)
+                  sp = u / d if d > 0 else 0.0
+                  flag = "  <-- CHECK" if sp < 0.98 else ""
+                  print(f"{k:<46} {u:10.1f} {d:10.1f} {sp:8.2f}x{flag}")
+                  parts.append(f"{k}:{u:.1f}->{d:.1f}({sp:.2f}x)")
+                  if sp < 0.98:
+                      regressions.append(f"{test}:{k}={sp:.2f}x")
+              entry = f"[{test}/{fn_pat or 'all'}] " + ", ".join(parts)
+              if test == "vvc_alf":
+                  alf_details.append(entry)
+              else:
+                  sao_nl_details.append(entry)
+          print(f"::notice title=FFmpeg ARM64 ({CPU_BRAND}) SAO & NLMeans::" + " || ".join(sao_nl_details))
+          print(f"::notice title=FFmpeg ARM64 ({CPU_BRAND}) VVC ALF::" + " || ".join(alf_details))
+          if regressions:
+              print("::warning title=FFmpeg ARM64 Kernels Below 0.98x::" + " | ".join(regressions))
+          PYEOF
+          git worktree remove --force /tmp/upstream-9.1
+      - name: "Final Boss #2b — libdav1d 1.5.5 ARM64 Same-ISA NEON-vs-NEON Controlled A/B Proof (Apple Silicon, Zero PGO)"
+        run: |
+          CPU_BRAND=$(sysctl -n machdep.cpu.brand_string)
+          brew install meson ninja
+          git clone https://github.com/videolan/dav1d.git /tmp/dav1d-up || git clone https://code.videolan.org/videolan/dav1d.git /tmp/dav1d-up
+          git -C /tmp/dav1d-up checkout 12da134
+          cp -a /tmp/dav1d-up /tmp/dav1d-dk
+          for pf in patches/dav1d/*.patch; do
+            echo "Applying $pf ..."
+            git -C /tmp/dav1d-dk apply "$PWD/$pf"
+          done
+          meson setup /tmp/dav1d-up/build /tmp/dav1d-up --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=false -Denable_examples=false
+          ninja -C /tmp/dav1d-up/build tests/checkasm
+          meson setup /tmp/dav1d-dk/build /tmp/dav1d-dk --buildtype=release -Dtrim_dsp=false -Denable_tests=true -Denable_tools=false -Denable_examples=false
+          if ! ninja -C /tmp/dav1d-dk/build tests/checkasm > /tmp/dav1d_build.log 2>&1; then
+            tail -n 60 /tmp/dav1d_build.log
+            echo "::error::$(tail -n 25 /tmp/dav1d_build.log | tr '\n' ' ')"
+            exit 1
+          fi
+          for seed in 1 2 3; do
+            echo "=== dav1d ARM64 FULL checkasm seed=$seed ==="
+            if ! /tmp/dav1d-dk/build/tests/checkasm $seed > /tmp/dav1d_chk.log 2>&1 || ! grep -q "tests passed" /tmp/dav1d_chk.log; then
+              tail -n 40 /tmp/dav1d_chk.log
+              echo "::error::$(tail -n 25 /tmp/dav1d_chk.log | tr '\n' ' ')"
+              exit 1
+            fi
+            tail -n 5 /tmp/dav1d_chk.log
+          done
+          CPU_BRAND="$CPU_BRAND" python3 - << 'PYEOF'
+          import subprocess, statistics, os
+          CPU_BRAND = os.environ.get("CPU_BRAND", "")
+
+          UP = "/tmp/dav1d-up/build/tests/checkasm"
+          DK = "/tmp/dav1d-dk/build/tests/checkasm"
+
+          suites = [
+              ("ipred_8bpc",            "intra_pred_paeth*", "neon"),
+              ("ipred_16bpc",           "intra_pred_paeth*", "neon"),
+              ("looprestoration_16bpc", "wiener_*",          "neon"),
+          ]
+
+          def run_dav1d_csv(exe, test, fn_pat):
+              cmd = [exe, "--bench", "--csv", f"--test={test}"]
+              if fn_pat:
+                  cmd.append(f"--function={fn_pat}")
+              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              if proc.returncode != 0:
+                  print(f"::error title=dav1d ARM64 bench failed ({test})::{(proc.stderr + ' ' + proc.stdout)[-400:].replace(chr(10), ' ')}")
+                  raise SystemExit(1)
+              res = {}
+              for line in proc.stdout.splitlines():
+                  parts = line.strip().split(",")
+                  if len(parts) >= 5:
+                      try:
+                          # Use ns column (parts[4]) on Apple Silicon (cycles column is timer ticks)
+                          val = float(parts[4]) if float(parts[4]) > 0 else float(parts[2])
+                          if val > 0:
+                              res[f"{parts[0]}_{parts[1]}"] = val
+                      except ValueError:
+                          pass
+              return res, proc.stdout
+
+          all_details = []
+          regressions = []
+          for test, fn_pat, suf in suites:
+              u_runs, d_runs = [], []
+              raw_sample = ""
+              for i in range(3):
+                  ru, raw_u = run_dav1d_csv(UP, test, fn_pat)
+                  rd, _ = run_dav1d_csv(DK, test, fn_pat)
+                  u_runs.append(ru); d_runs.append(rd)
+                  if i == 0: raw_sample = raw_u
+              keys = sorted(k for k in u_runs[0] if k.endswith(f"_{suf}") and k in d_runs[0])
+              if not keys:
+                  print(f"::warning title=dav1d ARM64 empty ({test})::{raw_sample[:300].replace(chr(10), ' ')}")
+                  continue
+              print(f"\n=== libdav1d ARM64 Same-ISA NEON-vs-NEON: {test} ===")
+              print(f"{'Kernel (Exact Same ISA)':<42} {'Upstream ns':>11} {'Deckard ns':>11} {'Speedup':>9}")
+              print("-" * 76)
+              parts = []
+              for k in keys:
+                  u = statistics.median(r[k] for r in u_runs)
+                  d = statistics.median(r[k] for r in d_runs)
+                  sp = u / d if d > 0 else 0.0
+                  flag = "  <-- CHECK" if sp < 0.98 else ""
+                  print(f"{k:<42} {u:11.2f} {d:11.2f} {sp:8.2f}x{flag}")
+                  parts.append(f"{k}:{u:.2f}->{d:.2f}ns({sp:.2f}x)")
+                  if sp < 0.98:
+                      regressions.append(f"{test}:{k}={sp:.2f}x")
+              all_details.append(f"[{test}] " + ", ".join(parts))
+          print(f"::notice title=dav1d ARM64 ({CPU_BRAND}) Same-ISA NEON-vs-NEON::" + " || ".join(all_details))
+          if regressions:
+              print("::warning title=dav1d ARM64 Kernels Below 0.98x::" + " | ".join(regressions))
+          PYEOF
 
   windows-x64-msvc:
     name: Windows x64 (MSVC LTO + 40-case swscale parity)
