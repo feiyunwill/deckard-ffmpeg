@@ -104,7 +104,6 @@ typedef struct FileContext {
     int follow;
     int seekable;
     int fast_ro;
-    int64_t cached_size;
     int64_t read_pos;
 #ifdef _WIN32
     HANDLE win_handle;
@@ -281,6 +280,23 @@ static int file_close(URLContext *h)
     return (ret == -1) ? AVERROR(errno) : 0;
 }
 
+static int64_t file_live_size(const FileContext *c)
+{
+#ifdef _WIN32
+    LARGE_INTEGER li;
+    if (c->win_handle && c->win_handle != INVALID_HANDLE_VALUE) {
+        if (!GetFileSizeEx(c->win_handle, &li))
+            return AVERROR(EIO);
+        return li.QuadPart;
+    }
+#endif
+    {
+        struct stat st;
+        int ret = fstat(c->fd, &st);
+        return ret < 0 ? AVERROR(errno) : (S_ISFIFO(st.st_mode) ? 0 : st.st_size);
+    }
+}
+
 /* XXX: use llseek */
 static int64_t file_seek(URLContext *h, int64_t pos, int whence)
 {
@@ -292,7 +308,7 @@ static int64_t file_seek(URLContext *h, int64_t pos, int whence)
 
     if (c->fast_ro) {
         if (whence == AVSEEK_SIZE)
-            return c->cached_size;
+            return file_live_size(c);
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
         if (whence == SEEK_SET) {
             if (pos < 0)
@@ -300,13 +316,22 @@ static int64_t file_seek(URLContext *h, int64_t pos, int whence)
             c->read_pos = pos;
             return pos;
         } else if (whence == SEEK_CUR) {
-            int64_t np = c->read_pos + pos;
+            int64_t np;
+            if (pos > 0 && c->read_pos > INT64_MAX - pos)
+                return AVERROR(EINVAL);
+            np = c->read_pos + pos;
             if (np < 0)
                 return AVERROR(EINVAL);
             c->read_pos = np;
             return np;
         } else if (whence == SEEK_END) {
-            int64_t np = c->cached_size + pos;
+            int64_t sz = file_live_size(c);
+            int64_t np;
+            if (sz < 0)
+                return sz;
+            if (pos > 0 && sz > INT64_MAX - pos)
+                return AVERROR(EINVAL);
+            np = sz + pos;
             if (np < 0)
                 return AVERROR(EINVAL);
             c->read_pos = np;
@@ -400,7 +425,6 @@ static int file_open(URLContext *h, const char *filename, int flags)
 
         if (st_ok && S_ISREG(st.st_mode) && !(flags & AVIO_FLAG_WRITE) &&
             !c->follow && !h->is_streamed) {
-            c->cached_size = st.st_size;
             c->read_pos    = 0;
 #ifdef _WIN32
             {
