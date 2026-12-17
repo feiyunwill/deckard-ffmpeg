@@ -1,0 +1,777 @@
+diff --git a/src/x86/mc16_avx2.asm b/src/x86/mc16_avx2.asm
+index 45e6739..5f4ee83 100644
+--- a/src/x86/mc16_avx2.asm
++++ b/src/x86/mc16_avx2.asm
+@@ -6673,123 +6673,225 @@ cglobal emu_edge_16bpc, 10, 13, 1, bw, bh, iw, ih, x, y, dst, dstride, src, sstr
+ .end:
+     RET
+ 
+-cglobal resize_16bpc, 6, 12, 16, dst, dst_stride, src, src_stride, \
+-                                 dst_w, h, src_w, dx, mx0, pxmax
++cglobal resize_16bpc, 6, 14, 16, 192, dst, dst_stride, src, src_stride, \
++                                      dst_w, h, src_w, dx, mx0, pxmax
+     sub          dword mx0m, 4<<14
+     sub        dword src_wm, 8
+     vpbroadcastd         m5, dxm
+     vpbroadcastd         m8, mx0m
+     vpbroadcastd         m6, src_wm
+- DEFINE_ARGS dst, dst_stride, src, src_stride, dst_w, h, x, _, _, pxmax
+-    LEA                  r7, $$
+-%define base r7-$$
++    mov            [rsp+128], dstq
++    mov            [rsp+136], srcq
++    mov            [rsp+144], hd
++    mov            [rsp+152], dst_wd
++    LEA                 r13, $$
++%define base r13-$$
+     vpbroadcastd         m3, [base+pd_64]
+     vpbroadcastw        xm7, pxmaxm
+     pmaddwd              m2, m5, [base+rescale_mul] ; dx*[0,1,2,3,4,5,6,7]
+     pslld                m5, 3                      ; dx*8
+     pslld                m6, 14
+     paddd                m8, m2                     ; mx+[0..7]*dx
+-.loop_y:
+-    xor                  xd, xd
+-    mova                 m4, m8             ; per-line working version of mx
++    mova            [rsp+0], m8                     ; mx_init
++    mova           [rsp+32], m5                     ; dx*8
++    mova           [rsp+64], m6                     ; (src_w-8)<<14
++
++.strip_loop:
++    mov                 r4d, [rsp+144]              ; remaining h
++    mov                 r5d, 32
++    cmp                 r4d, r5d
++    cmovg               r4d, r5d                    ; strip_h = min(h, 32)
++    mov           [rsp+148], r4d
++    mova                 m4, [rsp+0]                ; reset mx for strip
++    mova           [rsp+96], m4
++    mov     dword [rsp+156], 0                      ; x = 0
++
+ .loop_x:
++    mova                 m4, [rsp+96]
++    mova                 m6, [rsp+64]
+     vpbroadcastd        m10, [base+pd_63]
+     pxor                 m2, m2
+     pmaxsd               m0, m4, m2
+-    psrad                m9, m4, 8          ; filter offset (unmasked)
+-    pminsd               m0, m6             ; iclip(mx, 0, src_w-8)
+-    psubd                m1, m4, m0         ; pshufb offset
+-    psrad                m0, 14             ; clipped src_x offset
+-    psrad                m1, 14             ; pshufb edge_emu offset
+-    pand                 m9, m10            ; filter offset (masked)
+-    ; load source pixels
+-    movd                r8d, xm0
+-    pextrd              r9d, xm0, 1
+-    pextrd             r10d, xm0, 2
+-    pextrd             r11d, xm0, 3
+-    vextracti128        xm0, m0, 1
+-    movu               xm10, [srcq+r8*2]
+-    movu               xm11, [srcq+r9*2]
+-    movu               xm12, [srcq+r10*2]
+-    movu               xm13, [srcq+r11*2]
+-    movd                r8d, xm0
+-    pextrd              r9d, xm0, 1
+-    pextrd             r10d, xm0, 2
+-    pextrd             r11d, xm0, 3
+-    vinserti128         m10, [srcq+r8*2], 1
+-    vinserti128         m11, [srcq+r9*2], 1
+-    vinserti128         m12, [srcq+r10*2], 1
+-    vinserti128         m13, [srcq+r11*2], 1
+-    ptest                m1, m1
+-    jz .filter
+-    movq                 r9, xm1
+-    pextrq              r11, xm1, 1
+-    movsxd               r8, r9d
+-    sar                  r9, 32
+-    movsxd              r10, r11d
+-    sar                 r11, 32
+-    vextracti128        xm1, m1, 1
+-    movu               xm14, [base+resize_shuf+8+r8*2]
+-    movu               xm15, [base+resize_shuf+8+r9*2]
+-    movu                xm0, [base+resize_shuf+8+r10*2]
+-    movu                xm2, [base+resize_shuf+8+r11*2]
+-    movq                 r9, xm1
+-    pextrq              r11, xm1, 1
+-    movsxd               r8, r9d
+-    sar                  r9, 32
+-    movsxd              r10, r11d
+-    sar                 r11, 32
+-    vinserti128         m14, [base+resize_shuf+8+r8*2], 1
+-    vinserti128         m15, [base+resize_shuf+8+r9*2], 1
+-    vinserti128          m0, [base+resize_shuf+8+r10*2], 1
+-    vinserti128          m2, [base+resize_shuf+8+r11*2], 1
+-    pshufb              m10, m14
+-    pshufb              m11, m15
+-    pshufb              m12, m0
+-    pshufb              m13, m2
+-.filter:
+-    movd                r8d, xm9
+-    pextrd              r9d, xm9, 1
+-    pextrd             r10d, xm9, 2
+-    pextrd             r11d, xm9, 3
++    psrad                m9, m4, 8                  ; filter offset (unmasked)
++    pminsd               m0, m6                     ; iclip(mx, 0, src_w-8)
++    psubd                m1, m4, m0                 ; pshufb offset
++    psrad                m0, 14                     ; clipped src_x offset
++    psrad                m1, 14                     ; pshufb edge_emu offset
++    pand                 m9, m10                    ; filter offset (masked)
++    paddd                m4, [rsp+32]               ; advance mx by dx*8
++    mova           [rsp+96], m4
++    pslld                m0, 1                      ; byte offsets: src_x * 2
++
++    ; Hoist 4 filter vectors into m12..m15 for all strip_h rows
++    movd                r5d, xm9
++    pextrd              r6d, xm9, 1
++    pextrd              r7d, xm9, 2
++    pextrd              r8d, xm9, 3
+     vextracti128        xm9, m9, 1
+-    movq               xm14, [base+resize_filter+r8*8]
+-    movq               xm15, [base+resize_filter+r9*8]
+-    movq                xm0, [base+resize_filter+r10*8]
+-    movq                xm2, [base+resize_filter+r11*8]
+-    movd                r8d, xm9
+-    pextrd              r9d, xm9, 1
+-    pextrd             r10d, xm9, 2
+-    pextrd             r11d, xm9, 3
+-    movhps             xm14, [base+resize_filter+r8*8]
+-    movhps             xm15, [base+resize_filter+r9*8]
+-    movhps              xm0, [base+resize_filter+r10*8]
+-    movhps              xm2, [base+resize_filter+r11*8]
++    movq               xm12, [base+resize_filter+r5*8]
++    movq               xm13, [base+resize_filter+r6*8]
++    movq               xm14, [base+resize_filter+r7*8]
++    movq               xm15, [base+resize_filter+r8*8]
++    movd                r5d, xm9
++    pextrd              r6d, xm9, 1
++    pextrd              r7d, xm9, 2
++    pextrd              r8d, xm9, 3
++    movhps             xm12, [base+resize_filter+r5*8]
++    movhps             xm13, [base+resize_filter+r6*8]
++    movhps             xm14, [base+resize_filter+r7*8]
++    movhps             xm15, [base+resize_filter+r8*8]
++    pmovsxbw            m12, xm12
++    pmovsxbw            m13, xm13
+     pmovsxbw            m14, xm14
+     pmovsxbw            m15, xm15
+-    pmovsxbw             m0, xm0
+-    pmovsxbw             m2, xm2
+-    pmaddwd             m10, m14
+-    pmaddwd             m11, m15
+-    pmaddwd             m12, m0
+-    pmaddwd             m13, m2
+-    phaddd              m10, m11
+-    phaddd              m12, m13
+-    phaddd              m10, m12
+-    psubd               m10, m3, m10
+-    psrad               m10, 7
+-    vextracti128        xm0, m10, 1
+-    packusdw           xm10, xm0
+-    pminsw             xm10, xm7
+-    mova        [dstq+xq*2], xm10
+-    paddd                m4, m5
+-    add                  xd, 8
+-    cmp                  xd, dst_wd
++
++    vptest               m1, m1
++    jnz .setup_edge
++
++    ; Extract all 8 byte offsets into r5..r12
++    movd                r5d, xm0
++    pextrd              r6d, xm0, 1
++    pextrd              r7d, xm0, 2
++    pextrd              r8d, xm0, 3
++    vextracti128        xm0, m0, 1
++    movd                r9d, xm0
++    pextrd             r10d, xm0, 1
++    pextrd             r11d, xm0, 2
++    pextrd             r12d, xm0, 3
++    mov                  r0, [rsp+128]
++    mov                 r4d, [rsp+156]
++    mov                  r2, [rsp+136]
++    lea                  r0, [r0+r4*2]
++    mov                 r4d, [rsp+148]
++
++.y_loop_interior:
++    movu                xm0, [r2+r5]
++    movu                xm1, [r2+r6]
++    movu                xm2, [r2+r7]
++    movu                xm4, [r2+r8]
++    vinserti128          m0, [r2+r9], 1
++    vinserti128          m1, [r2+r10], 1
++    vinserti128          m2, [r2+r11], 1
++    vinserti128          m4, [r2+r12], 1
++    pmaddwd              m0, m12
++    pmaddwd              m1, m13
++    pmaddwd              m2, m14
++    pmaddwd              m4, m15
++    punpckldq            m5, m0, m1
++    punpckhdq            m0, m1
++    punpckldq            m6, m2, m4
++    punpckhdq            m2, m4
++    paddd                m0, m5
++    paddd                m2, m6
++    punpcklqdq           m5, m0, m2
++    punpckhqdq           m0, m2
++    paddd                m0, m5
++    psubd                m0, m3, m0
++    psrad                m0, 7
++    vextracti128        xm1, m0, 1
++    packusdw            xm0, xm1
++    pminsw              xm0, xm7
++    mova               [r0], xm0
++    add                  r2, r3
++    add                  r0, r1
++    dec                 r4d
++    jg .y_loop_interior
++    jmp .next_x
++
++.setup_edge:
++    ; Hoist 4 edge-emulation pshufb masks into m8..m11
++    movq                 r6, xm1
++    pextrq               r8, xm1, 1
++    movsxd               r5, r6d
++    sar                  r6, 32
++    movsxd               r7, r8d
++    sar                  r8, 32
++    vextracti128        xm1, m1, 1
++    movu                xm8, [base+resize_shuf+8+r5*2]
++    movu                xm9, [base+resize_shuf+8+r6*2]
++    movu               xm10, [base+resize_shuf+8+r7*2]
++    movu               xm11, [base+resize_shuf+8+r8*2]
++    movq                 r6, xm1
++    pextrq               r8, xm1, 1
++    movsxd               r5, r6d
++    sar                  r6, 32
++    movsxd               r7, r8d
++    sar                  r8, 32
++    vinserti128          m8, [base+resize_shuf+8+r5*2], 1
++    vinserti128          m9, [base+resize_shuf+8+r6*2], 1
++    vinserti128         m10, [base+resize_shuf+8+r7*2], 1
++    vinserti128         m11, [base+resize_shuf+8+r8*2], 1
++
++    movd                r5d, xm0
++    pextrd              r6d, xm0, 1
++    pextrd              r7d, xm0, 2
++    pextrd              r8d, xm0, 3
++    vextracti128        xm0, m0, 1
++    movd                r9d, xm0
++    pextrd             r10d, xm0, 1
++    pextrd             r11d, xm0, 2
++    pextrd             r12d, xm0, 3
++    mov                  r0, [rsp+128]
++    mov                 r4d, [rsp+156]
++    mov                  r2, [rsp+136]
++    lea                  r0, [r0+r4*2]
++    mov                 r4d, [rsp+148]
++
++.y_loop_edge:
++    movu                xm0, [r2+r5]
++    movu                xm1, [r2+r6]
++    movu                xm2, [r2+r7]
++    movu                xm4, [r2+r8]
++    vinserti128          m0, [r2+r9], 1
++    vinserti128          m1, [r2+r10], 1
++    vinserti128          m2, [r2+r11], 1
++    vinserti128          m4, [r2+r12], 1
++    pshufb               m0, m8
++    pshufb               m1, m9
++    pshufb               m2, m10
++    pshufb               m4, m11
++    pmaddwd              m0, m12
++    pmaddwd              m1, m13
++    pmaddwd              m2, m14
++    pmaddwd              m4, m15
++    punpckldq            m5, m0, m1
++    punpckhdq            m0, m1
++    punpckldq            m6, m2, m4
++    punpckhdq            m2, m4
++    paddd                m0, m5
++    paddd                m2, m6
++    punpcklqdq           m5, m0, m2
++    punpckhqdq           m0, m2
++    paddd                m0, m5
++    psubd                m0, m3, m0
++    psrad                m0, 7
++    vextracti128        xm1, m0, 1
++    packusdw            xm0, xm1
++    pminsw              xm0, xm7
++    mova               [r0], xm0
++    add                  r2, r3
++    add                  r0, r1
++    dec                 r4d
++    jg .y_loop_edge
++
++.next_x:
++    mov                 r4d, [rsp+156]
++    add                 r4d, 8
++    mov           [rsp+156], r4d
++    cmp                 r4d, [rsp+152]
+     jl .loop_x
+-    add                dstq, dst_strideq
+-    add                srcq, src_strideq
+-    dec                  hd
+-    jg .loop_y
++
++    mov                 r4d, [rsp+148]
++    sub           [rsp+144], r4d
++    jle .done
++    mov                  r5, r3
++    shl                  r5, 5
++    add           [rsp+136], r5
++    mov                  r5, r1
++    shl                  r5, 5
++    add           [rsp+128], r5
++    jmp .strip_loop
++.done:
+     RET
+ 
+ %endif ; ARCH_X86_64
+diff --git a/src/x86/mc_avx2.asm b/src/x86/mc_avx2.asm
+index f15ea42..9538706 100644
+--- a/src/x86/mc_avx2.asm
++++ b/src/x86/mc_avx2.asm
+@@ -67,6 +67,11 @@ pb_8x0_8x8:     db  0,  0,  0,  0,  0,  0,  0,  0,  8,  8,  8,  8,  8,  8,  8,
+ bdct_lb_dw:     db  0,  0,  0,  0,  4,  4,  4,  4,  8,  8,  8,  8, 12, 12, 12, 12
+ wswap:          db  2,  3,  0,  1,  6,  7,  4,  5, 10, 11,  8,  9, 14, 15, 12, 13
+ resize_shuf:    db  0,  0,  0,  0,  0,  1,  2,  3,  4,  5,  6,  7,  7,  7,  7,  7
++shuf_rel_01_45: db  0,  0,  0,  0,  0,  0,  0,  0,  4,  4,  4,  4,  4,  4,  4,  4
++shuf_rel_23_67: db  8,  8,  8,  8,  8,  8,  8,  8, 12, 12, 12, 12, 12, 12, 12, 12
++pb_0to7_0to7:   db  0,  1,  2,  3,  4,  5,  6,  7,  0,  1,  2,  3,  4,  5,  6,  7
++pd_m4:          dd -4
++pd_4:           dd  4
+ rescale_mul:    dd  0,  1,  2,  3,  4,  5,  6,  7
+ 
+ wm_420_sign:    dd 0x01020102, 0x01010101
+@@ -5917,140 +5922,328 @@ cglobal emu_edge_8bpc, 10, 13, 1, bw, bh, iw, ih, x, y, dst, dstride, src, sstri
+ .end:
+     RET
+ 
+-cglobal resize_8bpc, 6, 12, 16, dst, dst_stride, src, src_stride, \
+-                                dst_w, h, src_w, dx, mx0
++cglobal resize_8bpc, 6, 14, 16, 192, dst, dst_stride, src, src_stride, \
++                                     dst_w, h, src_w, dx, mx0
++    mov                 r6d, src_wm
++    mov                 r7d, dxm
+     sub          dword mx0m, 4<<14
+     sub        dword src_wm, 8
+     vpbroadcastd         m5, dxm
+     vpbroadcastd         m8, mx0m
+     vpbroadcastd         m6, src_wm
+-
+-    DEFINE_ARGS dst, dst_stride, src, src_stride, dst_w, h, x
+-    LEA                  r7, $$
+-%define base r7-$$
+-
+-    vpbroadcastd        xm3, [base+pw_m256]
+-    vpbroadcastd         m7, [base+pd_63]
+-    vbroadcasti128      m15, [base+pb_8x0_8x8]
++    mov            [rsp+128], dstq
++    mov            [rsp+136], srcq
++    mov            [rsp+144], hd
++    mov            [rsp+152], dst_wd
++    sub                 r6d, 16
++    mov           [rsp+160], r6d                    ; src_w - 16
++    LEA                 r13, $$
++%define base r13-$$
++    vpbroadcastd         m3, [base+pw_m256]
+     pmaddwd              m2, m5, [base+rescale_mul] ; dx*[0,1,2,3,4,5,6,7]
+     pslld                m5, 3                      ; dx*8
+     pslld                m6, 14
+     paddd                m8, m2                     ; mx+[0..7]*dx
+-    pxor                 m2, m2
+-
+-    ; m2 = 0, m3 = pmulhrsw constant for x=(x+64)>>7
+-    ; m8 = mx+[0..7]*dx, m5 = dx*8, m6 = src_w, m7 = 0x3f, m15=0,8
++    mova            [rsp+0], m8                     ; mx_init
++    mova           [rsp+32], m5                     ; dx*8
++    mova           [rsp+64], m6                     ; (src_w-8)<<14
++    test                r6d, r6d
++    js .small_strip_loop
++    cmp                 r7d, 16384
++    jg .small_strip_loop
+ 
+-.loop_y:
+-    xor                  xd, xd
+-    mova                 m4, m8                     ; per-line working version of mx
++.strip_loop:
++    mov                 r4d, [rsp+144]              ; remaining h
++    mov                 r5d, 32
++    cmp                 r4d, r5d
++    cmovg               r4d, r5d                    ; strip_h = min(h, 32)
++    mov           [rsp+148], r4d
++    mova                 m4, [rsp+0]                ; reset mx for strip
++    mova           [rsp+96], m4
++    mov     dword [rsp+156], 0                      ; x = 0
+ 
+ .loop_x:
++    mova                 m4, [rsp+96]
++    mova                 m6, [rsp+64]
++    vpbroadcastd         m7, [base+pd_63]
++    pxor                 m2, m2
+     pmaxsd               m0, m4, m2
+     psrad                m9, m4, 8                  ; filter offset (unmasked)
+     pminsd               m0, m6                     ; iclip(mx, 0, src_w-8)
+     psubd                m1, m4, m0                 ; pshufb offset
+-    psrad                m0, 14                     ; clipped src_x offset
+-    psrad                m1, 14                     ; pshufb edge_emu offset
++    psrad                m0, 14                     ; clipped src_x[0..7]
++    psrad                m1, 14                     ; edge_emu offset
+     pand                 m9, m7                     ; filter offset (masked)
++    paddd                m4, [rsp+32]               ; advance mx by dx*8
++    mova           [rsp+96], m4
+ 
+-    ; load source pixels - this ugly code is vpgatherdq emulation since
+-    ; directly using vpgatherdq on Haswell is quite a bit slower :(
+-    movd                r8d, xm0
+-    pextrd              r9d, xm0, 1
+-    pextrd             r10d, xm0, 2
+-    pextrd             r11d, xm0, 3
+-    vextracti128        xm0, m0, 1
+-    movq               xm12, [srcq+r8]
+-    movq               xm13, [srcq+r10]
+-    movhps             xm12, [srcq+r9]
+-    movhps             xm13, [srcq+r11]
+-    movd                r8d, xm0
+-    pextrd              r9d, xm0, 1
+-    pextrd             r10d, xm0, 2
+-    pextrd             r11d, xm0, 3
+-    vinserti128         m12, [srcq+r8], 1
+-    vinserti128         m13, [srcq+r10], 1
+-    vpbroadcastq        m10, [srcq+r9]
+-    vpbroadcastq        m11, [srcq+r11]
+-    vpblendd            m12, m10, 11000000b
+-    vpblendd            m13, m11, 11000000b
++    ; Hoist 2 filter YMMs into m12, m13 for all strip_h rows
++    movd                r5d, xm9
++    pextrd              r6d, xm9, 1
++    pextrd              r7d, xm9, 2
++    pextrd              r8d, xm9, 3
++    vextracti128        xm9, m9, 1
++    movq               xm12, [base+resize_filter+r5*8]
++    movq               xm13, [base+resize_filter+r7*8]
++    movhps             xm12, [base+resize_filter+r6*8]
++    movhps             xm13, [base+resize_filter+r8*8]
++    movd                r5d, xm9
++    pextrd              r6d, xm9, 1
++    pextrd              r7d, xm9, 2
++    pextrd              r8d, xm9, 3
++    movq                xm2, [base+resize_filter+r5*8]
++    movq                xm4, [base+resize_filter+r7*8]
++    movhps              xm2, [base+resize_filter+r6*8]
++    movhps              xm4, [base+resize_filter+r8*8]
++    vinserti128         m12, m12, xm2, 1
++    vinserti128         m13, m13, xm4, 1
++
++    ; Compute base_x = min(src_x[0], src_w - 16) so all 8 windows fit in [base_x .. base_x+15]!
++    movd                r9d, xm0                    ; base_x = src_x[0]
++    mov                 r6d, [rsp+160]              ; src_w - 16
++    cmp                 r9d, r6d
++    cmovg               r9d, r6d
++    movd                xm2, r9d
++    vpbroadcastd         m2, xm2
++    psubd                m0, m2                     ; rel_x[0..7] in [0..8]
++    vbroadcasti128       m6, [base+shuf_rel_01_45]
++    vbroadcasti128       m7, [base+shuf_rel_23_67]
++    pshufb               m6, m0, m6                 ; [rel0*8, rel1*8 | rel4*8, rel5*8]
++    pshufb               m7, m0, m7                 ; [rel2*8, rel3*8 | rel6*8, rel7*8]
+ 
+-    ; if no emulation is required, we don't need to shuffle or emulate edges
+-    ; this also saves 2 quasi-vpgatherdqs
+     vptest               m1, m1
+-    jz .filter
++    jnz .build_edge_shuf
++    vbroadcasti128      m10, [base+pb_0to7_0to7]
++    paddb               m11, m10, m7
++    paddb               m10, m6
++    jmp .run_y
+ 
+-    movq                 r9, xm1
+-    pextrq              r11, xm1, 1
+-    movsxd               r8, r9d
+-    sar                  r9, 32
+-    movsxd              r10, r11d
+-    sar                 r11, 32
++.build_edge_shuf:
++    vpbroadcastd         m2, [base+pd_m4]
++    vpbroadcastd         m4, [base+pd_4]
++    pmaxsd               m1, m2
++    pminsd               m1, m4
++    movq                 r6, xm1
++    pextrq               r8, xm1, 1
++    movsxd               r5, r6d
++    sar                  r6, 32
++    movsxd               r7, r8d
++    sar                  r8, 32
+     vextracti128        xm1, m1, 1
+-    movq               xm14, [base+resize_shuf+4+r8]
+-    movq                xm0, [base+resize_shuf+4+r10]
+-    movhps             xm14, [base+resize_shuf+4+r9]
+-    movhps              xm0, [base+resize_shuf+4+r11]
+-    movq                 r9, xm1
+-    pextrq              r11, xm1, 1
+-    movsxd               r8, r9d
+-    sar                  r9, 32
+-    movsxd              r10, r11d
+-    sar                 r11, 32
+-    vinserti128         m14, [base+resize_shuf+4+r8], 1
+-    vinserti128          m0, [base+resize_shuf+4+r10], 1
+-    vpbroadcastq        m10, [base+resize_shuf+4+r9]
+-    vpbroadcastq        m11, [base+resize_shuf+4+r11]
+-    vpblendd            m14, m10, 11000000b
+-    vpblendd             m0, m11, 11000000b
++    movq               xm10, [base+resize_shuf+4+r5]
++    movq               xm11, [base+resize_shuf+4+r7]
++    movhps             xm10, [base+resize_shuf+4+r6]
++    movhps             xm11, [base+resize_shuf+4+r8]
++    movq                 r6, xm1
++    pextrq               r8, xm1, 1
++    movsxd               r5, r6d
++    sar                  r6, 32
++    movsxd               r7, r8d
++    sar                  r8, 32
++    movq                xm2, [base+resize_shuf+4+r5]
++    movq                xm4, [base+resize_shuf+4+r7]
++    movhps              xm2, [base+resize_shuf+4+r6]
++    movhps              xm4, [base+resize_shuf+4+r8]
++    vinserti128         m10, m10, xm2, 1
++    vinserti128         m11, m11, xm4, 1
++    paddb               m10, m6
++    paddb               m11, m7
+ 
+-    paddb               m14, m15
+-    paddb                m0, m15
+-    pshufb              m12, m14
+-    pshufb              m13, m0
++.run_y:
++    mov                  r2, [rsp+136]
++    add                  r2, r9                     ; src_strip + base_x
++    mov                  r0, [rsp+128]
++    mov                 r4d, [rsp+156]
++    add                  r0, r4                     ; dst_strip + x
++    mov                 r4d, [rsp+148]
++    sub                 r4d, 2
++    jl .check_tail_y
+ 
+-.filter:
+-    movd                r8d, xm9
+-    pextrd              r9d, xm9, 1
+-    pextrd             r10d, xm9, 2
+-    pextrd             r11d, xm9, 3
+-    vextracti128        xm9, m9, 1
+-    movq               xm10, [base+resize_filter+r8*8]
+-    movq               xm11, [base+resize_filter+r10*8]
+-    movhps             xm10, [base+resize_filter+r9*8]
+-    movhps             xm11, [base+resize_filter+r11*8]
+-    movd                r8d, xm9
+-    pextrd              r9d, xm9, 1
+-    pextrd             r10d, xm9, 2
+-    pextrd             r11d, xm9, 3
+-    vinserti128         m10, [base+resize_filter+r8*8], 1
+-    vinserti128         m11, [base+resize_filter+r10*8], 1
+-    vpbroadcastq        m14, [base+resize_filter+r9*8]
+-    vpbroadcastq         m1, [base+resize_filter+r11*8]
+-    vpblendd            m10, m14, 11000000b
+-    vpblendd            m11, m1, 11000000b
++.y_loop_2:
++    vbroadcasti128       m0, [r2]
++    vbroadcasti128       m2, [r2+r3]
++    lea                  r2, [r2+r3*2]
++    pshufb               m1, m0, m11
++    pshufb               m0, m10
++    pshufb               m4, m2, m11
++    pshufb               m2, m10
++    pmaddubsw            m0, m12
++    pmaddubsw            m1, m13
++    pmaddubsw            m2, m12
++    pmaddubsw            m4, m13
++    phaddw               m0, m1
++    phaddw               m2, m4
++    vperm2i128           m5, m0, m2, 0x20
++    vperm2i128           m0, m0, m2, 0x31
++    phaddsw              m5, m0
++    pmulhrsw             m5, m3
++    packuswb             m5, m5
++    vextracti128        xm0, m5, 1
++    movq               [r0], xm5
++    movq            [r0+r1], xm0
++    lea                  r0, [r0+r1*2]
++    sub                 r4d, 2
++    jge .y_loop_2
+ 
+-    pmaddubsw           m12, m10
+-    pmaddubsw           m13, m11
+-    phaddw              m12, m13
+-    vextracti128       xm13, m12, 1
+-    phaddsw            xm12, xm13
+-    pmulhrsw           xm12, xm3                    ; x=(x+64)>>7
+-    packuswb           xm12, xm12
+-    movq          [dstq+xq], xm12
++.check_tail_y:
++    add                 r4d, 2
++    jz .next_x
++    vbroadcasti128       m0, [r2]
++    pshufb               m1, m0, m11
++    pshufb               m0, m10
++    pmaddubsw            m0, m12
++    pmaddubsw            m1, m13
++    phaddw               m0, m1
++    vextracti128        xm1, m0, 1
++    phaddsw             xm0, xm1
++    pmulhrsw            xm0, xm3
++    packuswb            xm0, xm0
++    movq               [r0], xm0
+ 
+-    paddd                m4, m5
+-    add                  xd, 8
+-    cmp                  xd, dst_wd
++.next_x:
++    mov                 r4d, [rsp+156]
++    add                 r4d, 8
++    mov           [rsp+156], r4d
++    cmp                 r4d, [rsp+152]
+     jl .loop_x
+ 
+-    add                dstq, dst_strideq
+-    add                srcq, src_strideq
+-    dec                  hd
+-    jg .loop_y
++    mov                 r4d, [rsp+148]
++    sub           [rsp+144], r4d
++    jle .done
++    mov                  r5, r3
++    shl                  r5, 5                      ; 32 * src_stride
++    add           [rsp+136], r5
++    mov                  r5, r1
++    shl                  r5, 5                      ; 32 * dst_stride
++    add           [rsp+128], r5
++    jmp .strip_loop
++.done:
+     RET
+ 
++; Fallback for tiny src_w < 16 or dx > 16384 (downscale)
++.small_strip_loop:
++    mov                 r4d, [rsp+144]
++    mov                 r5d, 16
++    cmp                 r4d, r5d
++    cmovg               r4d, r5d
++    mov           [rsp+148], r4d
++    mova                 m4, [rsp+0]
++    mova           [rsp+96], m4
++    mov     dword [rsp+156], 0
++.small_loop_x:
++    mova                 m4, [rsp+96]
++    mova                 m6, [rsp+64]
++    vpbroadcastd         m7, [base+pd_63]
++    pxor                 m2, m2
++    pmaxsd               m0, m4, m2
++    psrad                m9, m4, 8
++    pminsd               m0, m6
++    psubd                m1, m4, m0
++    psrad                m0, 14
++    psrad                m1, 14
++    pand                 m9, m7
++    paddd                m4, [rsp+32]
++    mova           [rsp+96], m4
++    movd                r5d, xm9
++    pextrd              r6d, xm9, 1
++    pextrd              r7d, xm9, 2
++    pextrd              r8d, xm9, 3
++    vextracti128        xm9, m9, 1
++    movq               xm12, [base+resize_filter+r5*8]
++    movq               xm13, [base+resize_filter+r7*8]
++    movhps             xm12, [base+resize_filter+r6*8]
++    movhps             xm13, [base+resize_filter+r8*8]
++    movd                r5d, xm9
++    pextrd              r6d, xm9, 1
++    pextrd              r7d, xm9, 2
++    pextrd              r8d, xm9, 3
++    movq                xm2, [base+resize_filter+r5*8]
++    movq                xm4, [base+resize_filter+r7*8]
++    movhps              xm2, [base+resize_filter+r6*8]
++    movhps              xm4, [base+resize_filter+r8*8]
++    vinserti128         m12, m12, xm2, 1
++    vinserti128         m13, m13, xm4, 1
++    vbroadcasti128      m15, [base+pb_8x0_8x8]
++    movq                 r6, xm1
++    pextrq               r8, xm1, 1
++    movsxd               r5, r6d
++    sar                  r6, 32
++    movsxd               r7, r8d
++    sar                  r8, 32
++    vextracti128        xm1, m1, 1
++    movq               xm10, [base+resize_shuf+4+r5]
++    movq               xm11, [base+resize_shuf+4+r7]
++    movhps             xm10, [base+resize_shuf+4+r6]
++    movhps             xm11, [base+resize_shuf+4+r8]
++    movq                 r6, xm1
++    pextrq               r8, xm1, 1
++    movsxd               r5, r6d
++    sar                  r6, 32
++    movsxd               r7, r8d
++    sar                  r8, 32
++    movq                xm2, [base+resize_shuf+4+r5]
++    movq                xm4, [base+resize_shuf+4+r7]
++    movhps              xm2, [base+resize_shuf+4+r6]
++    movhps              xm4, [base+resize_shuf+4+r8]
++    vinserti128         m10, m10, xm2, 1
++    vinserti128         m11, m11, xm4, 1
++    paddb               m10, m15
++    paddb               m11, m15
++    movd                r5d, xm0
++    pextrd              r6d, xm0, 1
++    pextrd              r7d, xm0, 2
++    pextrd              r8d, xm0, 3
++    vextracti128        xm0, m0, 1
++    movd                r9d, xm0
++    pextrd             r10d, xm0, 1
++    pextrd             r11d, xm0, 2
++    pextrd             r12d, xm0, 3
++    mov                  r0, [rsp+128]
++    mov                 r4d, [rsp+156]
++    mov                  r2, [rsp+136]
++    add                  r0, r4
++    mov                 r4d, [rsp+148]
++.small_y_loop:
++    movq                xm0, [r2+r5]
++    movq                xm1, [r2+r7]
++    movhps              xm0, [r2+r6]
++    movhps              xm1, [r2+r8]
++    movq                xm2, [r2+r9]
++    movq                xm4, [r2+r11]
++    movhps              xm2, [r2+r10]
++    movhps              xm4, [r2+r12]
++    vinserti128          m0, m0, xm2, 1
++    vinserti128          m1, m1, xm4, 1
++    pshufb               m0, m10
++    pshufb               m1, m11
++    pmaddubsw            m0, m12
++    pmaddubsw            m1, m13
++    phaddw               m0, m1
++    vextracti128        xm1, m0, 1
++    phaddsw             xm0, xm1
++    pmulhrsw            xm0, xm3
++    packuswb            xm0, xm0
++    movq               [r0], xm0
++    add                  r2, r3
++    add                  r0, r1
++    dec                 r4d
++    jg .small_y_loop
++    mov                 r4d, [rsp+156]
++    add                 r4d, 8
++    mov           [rsp+156], r4d
++    cmp                 r4d, [rsp+152]
++    jl .small_loop_x
++    mov                 r4d, [rsp+148]
++    sub           [rsp+144], r4d
++    jle .done
++    mov                  r5, r3
++    shl                  r5, 4
++    add           [rsp+136], r5
++    mov                  r5, r1
++    shl                  r5, 4
++    add           [rsp+128], r5
++    jmp .small_strip_loop
++
+ cglobal w_mask_420_8bpc, 4, 8, 14, dst, stride, tmp1, tmp2, w, h, mask, stride3
+ %define base r7-w_mask_420_avx2_table
+     lea                  r7, [w_mask_420_avx2_table]

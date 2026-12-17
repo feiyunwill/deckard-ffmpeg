@@ -1,0 +1,1625 @@
+diff --git a/src/x86/filmgrain16_avx2.asm b/src/x86/filmgrain16_avx2.asm
+index 128d178..ba9516d 100644
+--- a/src/x86/filmgrain16_avx2.asm
++++ b/src/x86/filmgrain16_avx2.asm
+@@ -87,71 +87,82 @@ SECTION .text
+ %define m(x) mangle(private_prefix %+ _ %+ x %+ SUFFIX)
+ 
+ INIT_YMM avx2
+-cglobal generate_grain_y_16bpc, 3, 9, 14, buf, fg_data, bdmax
++cglobal generate_grain_y_16bpc, 3, 14, 12, buf, fg_data, bdmax
+ %define base r4-generate_grain_y_16bpc_avx2_table
+     lea              r4, [generate_grain_y_16bpc_avx2_table]
+-    vpbroadcastw    xm0, [fg_dataq+FGData.seed]
++    movzx           r9d, word [fg_dataq+FGData.seed]
+     mov             r6d, [fg_dataq+FGData.grain_scale_shift]
+-    movq            xm1, [base+next_upperbit_mask]
+     mov              r3, -73*82*2
+     movsxd           r5, [fg_dataq+FGData.ar_coeff_lag]
+     lea             r7d, [bdmaxq+1]
+-    movq            xm4, [base+mul_bits]
+     shr             r7d, 11             ; 0 for 10bpc, 2 for 12bpc
+-    movq            xm5, [base+hmul_bits]
+     sub              r6, r7
+-    mova            xm6, [base+pb_mask]
+     sub            bufq, r3
+     vpbroadcastw    xm7, [base+round+r6*2-2]
+     lea              r6, [gaussian_sequence]
+     movsxd           r5, [r4+r5*4]
+ .loop:
+-    pand            xm2, xm0, xm1
+-    psrlw           xm3, xm2, 10
+-    por             xm2, xm3            ; bits 0xf, 0x1e, 0x3c and 0x78 are set
+-    pmullw          xm2, xm4            ; bits 0x0f00 are set
+-    pmulhuw         xm0, xm5
+-    pshufb          xm3, xm6, xm2       ; set 15th bit for next 4 seeds
+-    psllq           xm2, xm3, 30
+-    por             xm2, xm3
+-    psllq           xm3, xm2, 15
+-    por             xm2, xm0            ; aggregate each bit into next seed's high bit
+-    por             xm3, xm2            ; 4 next output seeds
+-    pshuflw         xm0, xm3, q3333
+-    psrlw           xm3, 5
+-    pand            xm2, xm0, xm1
+-    movq             r7, xm3
+-    psrlw           xm3, xm2, 10
+-    por             xm2, xm3
+-    pmullw          xm2, xm4
+-    pmulhuw         xm0, xm5
+-    movzx           r8d, r7w
+-    pshufb          xm3, xm6, xm2
+-    psllq           xm2, xm3, 30
+-    por             xm2, xm3
+-    psllq           xm3, xm2, 15
+-    por             xm0, xm2
++    ; 4-step parallel GPR LFSR (step 0..3)
++    mov             r7d, r9d
++    mov             r8d, r9d
++    shr             r7d, 1
++    shr             r8d, 3
++    xor             r7d, r9d
++    mov            r10d, r9d
++    shr            r10d, 12
++    xor             r8d, r10d
++    xor             r7d, r8d
++    and             r7d, 0xf
++    shl             r7d, 16
++    or              r7d, r9d
++    mov             r9d, r7d
++    shr             r9d, 4              ; state after 4 steps
++    ; 4-step parallel GPR LFSR (step 4..7) in parallel with lookups 0..3!
++    mov            r11d, r9d
++    mov            r12d, r9d
++    shr            r11d, 1
++    shr            r12d, 3
++    xor            r11d, r9d
++    mov            r13d, r9d
++    shr            r13d, 12
++    xor            r12d, r13d
++    xor            r11d, r12d
++    and            r11d, 0xf
++    shl            r11d, 16
++    or             r11d, r9d
++    mov             r9d, r11d
++    shr             r9d, 4              ; state after 8 steps
++
++    shr             r7d, 6
++    mov             r8d, r7d
++    and             r8d, 0x7ff
+     movd            xm2, [r6+r8*2]
+-    rorx             r8, r7, 32
+-    por             xm3, xm0
+-    shr             r7d, 16
+-    pinsrw          xm2, [r6+r7*2], 1
+-    pshuflw         xm0, xm3, q3333
+-    movzx           r7d, r8w
+-    psrlw           xm3, 5
+-    pinsrw          xm2, [r6+r7*2], 2
+-    shr             r8d, 16
+-    movq             r7, xm3
+-    pinsrw          xm2, [r6+r8*2], 3
+-    movzx           r8d, r7w
+-    pinsrw          xm2, [r6+r8*2], 4
+-    rorx             r8, r7, 32
+-    shr             r7d, 16
+-    pinsrw          xm2, [r6+r7*2], 5
+-    movzx           r7d, r8w
+-    pinsrw          xm2, [r6+r7*2], 6
+-    shr             r8d, 16
+-    pinsrw          xm2, [r6+r8*2], 7
++    shr             r7d, 1
++    mov             r8d, r7d
++    and             r8d, 0x7ff
++    pinsrw          xm2, [r6+r8*2], 1
++    shr             r7d, 1
++    mov             r8d, r7d
++    and             r8d, 0x7ff
++    pinsrw          xm2, [r6+r8*2], 2
++    shr             r7d, 1
++    pinsrw          xm2, [r6+r7*2], 3
++
++    shr            r11d, 6
++    mov            r12d, r11d
++    and            r12d, 0x7ff
++    pinsrw          xm2, [r6+r12*2], 4
++    shr            r11d, 1
++    mov            r12d, r11d
++    and            r12d, 0x7ff
++    pinsrw          xm2, [r6+r12*2], 5
++    shr            r11d, 1
++    mov            r12d, r11d
++    and            r12d, 0x7ff
++    pinsrw          xm2, [r6+r12*2], 6
++    shr            r11d, 1
++    pinsrw          xm2, [r6+r11*2], 7
++
+     paddw           xm2, xm2            ; otherwise bpc=12 w/ grain_scale_shift=0
+     pmulhrsw        xm2, xm7            ; shifts by 0, which pmulhrsw does not support
+     mova      [bufq+r3], xm2
+@@ -173,6 +184,7 @@ cglobal generate_grain_y_16bpc, 3, 9, 14, buf, fg_data, bdmax
+     pshufd          xm5, xm4, q1111
+     pshufd          xm4, xm4, q0000
+     vpbroadcastw    xm3, [base+round_vals+shiftq*2-12]    ; rnd
++    movd            xm6, shiftd
+     sub            bufq, 2*(82*73-(82*3+79))
+     mov              hd, 70
+     sar            maxd, 1
+@@ -189,27 +201,29 @@ cglobal generate_grain_y_16bpc, 3, 9, 14, buf, fg_data, bdmax
+     punpcklwd       xm1, xm3
+     pmaddwd         xm0, xm4
+     pmaddwd         xm1, xm5
++    pmovsxwd        xm2, [bufq+xq*2]            ; noise[0..3]
+     paddd           xm0, xm1
+-.x_loop_ar1_inner:
++    pslld           xm2, xm6                    ; noise << shift
++    paddd           xm0, xm2                    ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
+     movd          val0d, xm0
+-    psrldq          xm0, 4
++%else
++    pextrd        val0d, xm0, k
++%endif
+     imul          val3d, cf3d
+     add           val3d, val0d
+     sarx          val3d, val3d, shiftd
+-    movsx         val0d, word [bufq+xq*2]
+-    add           val3d, val0d
+     cmp           val3d, maxd
+     cmovg         val3d, maxd
+     cmp           val3d, mind
+     cmovl         val3d, mind
+-    mov word [bufq+xq*2], val3w
+-    ; keep val3d in-place as left for next x iteration
+-    inc              xq
+-    jz .x_loop_ar1_end
+-    test             xb, 3
+-    jnz .x_loop_ar1_inner
+-    jmp .x_loop_ar1
+-.x_loop_ar1_end:
++    mov word [bufq+xq*2+k*2], val3w
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar1
+     add            bufq, 82*2
+     dec              hd
+     jg .y_loop_ar1
+@@ -229,57 +243,63 @@ cglobal generate_grain_y_16bpc, 3, 9, 14, buf, fg_data, bdmax
+     vpermq           m1, m0, q3333                          ; cf4
+     vbroadcasti128  m11, [base+gen_shufA]
+     pshufd           m6, m0, q0000                          ; cf[5,6], cf[0-1]
+-    vbroadcasti128  m12, [base+gen_shufB]
++    vbroadcasti128   m5, [base+gen_shufB]
+     pshufd           m7, m0, q1111                          ; cf[7,8], cf[2-3]
+     punpckhwd       xm1, xm0
+-    pshufhw         xm9, xm0, q2121
+     pshufd          xm8, xm1, q0000                         ; cf[4,9]
+-    sar          bdmaxd, 1
+-    punpckhqdq      xm9, xm9                                ; cf[10,11]
+-    movd            xm4, bdmaxd                             ; max_grain
+-    pcmpeqd         xm5, xm5
++    movd            xm9, shiftd
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_y+10] ; c10
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_y+11] ; c11
++    sar          bdmaxd, 1                                  ; max_grain
++    mov             r4d, bdmaxd
++    mov             r5d, bdmaxd
++    xor             r5d, -1                                 ; min_grain
+     sub            bufq, 2*(82*73-(82*3+79))
+-    pxor            xm5, xm4                                ; min_grain
+-    DEFINE_ARGS buf, fg_data, h, x
++    DEFINE_ARGS buf, h, x, shift, max, min, _, c10, c11, v2, v1, t0, t1
+     mov              hd, 70
+ .y_loop_ar2:
+     mov              xq, -76
++    movsx           v2d, word [bufq+xq*2-4]
++    movsx           v1d, word [bufq+xq*2-2]
+ .x_loop_ar2:
+     vbroadcasti128   m2, [bufq+xq*2-82*4-4]        ; y=-2,x=[-2,+5]
+     vinserti128      m1, m2, [bufq+xq*2-82*2-4], 0 ; y=-1,x=[-2,+5]
+     pshufb           m0, m1, m11                   ; y=-1/-2,x=[-2/-1,-1/+0,+0/+1,+1/+2]
+     pmaddwd          m0, m6
+     punpckhwd       xm2, xm1                       ; y=-2/-1 interleaved, x=[+2,+5]
+-    pshufb           m1, m12                       ; y=-1/-2,x=[+0/+1,+1/+2,+2/+3,+3/+4]
++    pshufb           m1, m5                        ; y=-1/-2,x=[+0/+1,+1/+2,+2/+3,+3/+4]
+     pmaddwd          m1, m7
+     pmaddwd         xm2, xm8
+     paddd            m0, m1
+     vextracti128    xm1, m0, 1
+     paddd           xm0, xm10
+     paddd           xm2, xm0
+-    movu            xm0, [bufq+xq*2-4]      ; y=0,x=[-2,+5]
++    pmovsxwd        xm0, [bufq+xq*2]               ; noise[0..3]
+     paddd           xm2, xm1
+-    pmovsxwd        xm1, [bufq+xq*2]        ; in dwords, y=0,x=[0,3]
+-.x_loop_ar2_inner:
+-    pmaddwd         xm3, xm9, xm0
+-    psrldq          xm0, 2
+-    paddd           xm3, xm2
+-    psrldq          xm2, 4                  ; shift top to next pixel
+-    psrad           xm3, [fg_dataq+FGData.ar_coeff_shift]
+-    ; skip packssdw because we only care about one value
+-    paddd           xm3, xm1
+-    pminsd          xm3, xm4
+-    psrldq          xm1, 4
+-    pmaxsd          xm3, xm5
+-    pextrw  [bufq+xq*2], xm3, 0
+-    punpcklwd       xm3, xm3
+-    pblendw         xm0, xm3, 0010b
+-    inc              xq
+-    jz .x_loop_ar2_end
+-    test             xb, 3
+-    jnz .x_loop_ar2_inner
+-    jmp .x_loop_ar2
+-.x_loop_ar2_end:
++    pslld           xm0, xm9                       ; noise << shift
++    paddd           xm2, xm0                       ; top_sum + rnd + (noise << shift)
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm2
++%else
++    pextrd          t0d, xm2, k
++%endif
++    imul            v2d, c10d
++    add             t0d, v2d
++    mov             v2d, v1d
++    imul            v1d, c11d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov word [bufq+xq*2+k*2], v1w
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar2
+     add            bufq, 82*2
+     dec              hd
+     jg .y_loop_ar2
+@@ -293,30 +313,33 @@ cglobal generate_grain_y_16bpc, 3, 9, 14, buf, fg_data, bdmax
+     movd            xm0, [fg_dataq+FGData.ar_coeffs_y+14]    ; cf14-16
+     pinsrb          xm7, [fg_dataq+FGData.ar_coeffs_y+13], 7 ; cf0-6,13
+     pinsrb          xm0, [base+pb_1], 3                      ; cf14-16,pb_1
+-    movd            xm1, [fg_dataq+FGData.ar_coeffs_y+21]    ; cf21-23
+     vinserti128      m7, [fg_dataq+FGData.ar_coeffs_y+ 7], 1 ; cf7-13
+     vinserti128      m0, [fg_dataq+FGData.ar_coeffs_y+17], 1 ; cf17-20
+     vpbroadcastw   xm11, [base+round_vals+shiftq*2-12]
+-    movd           xm12, bdmaxd                              ; max_grain
+     punpcklbw        m7, m7                                  ; sign-extension
+     punpcklbw        m0, m0                                  ; sign-extension
+-    punpcklbw       xm1, xm1
+-    REPX   {psraw x, 8}, m7, m0, xm1
++    REPX   {psraw x, 8}, m7, m0
+     pshufd           m4, m7, q0000                           ; cf[0,1] | cf[7,8]
+     pshufd           m5, m7, q1111                           ; cf[2,3] | cf[9,10]
+     pshufd           m6, m7, q2222                           ; cf[4,5] | cf[11,12]
+     pshufd          xm7, xm7, q3333                          ; cf[6,13]
+     pshufd           m8, m0, q0000                           ; cf[14,15] | cf[17,18]
+     pshufd           m9, m0, q1111                           ; cf[16],pw_1 | cf[19,20]
+-    paddw           xm0, xm11, xm11
+-    pcmpeqd        xm13, xm13
+-    pblendw        xm10, xm1, xm0, 00001000b
+-    pxor           xm13, xm12                                ; min_grain
+-    DEFINE_ARGS buf, fg_data, h, x
++    movd           xm10, shiftd
++    movsx           r6d, byte [fg_dataq+FGData.ar_coeffs_y+21] ; c21
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_y+22] ; c22
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_y+23] ; c23
++    mov             r4d, bdmaxd                              ; max_grain
++    mov             r5d, bdmaxd
++    xor             r5d, -1                                  ; min_grain
++    DEFINE_ARGS buf, h, x, shift, max, min, c21, c22, c23, v3, v2, v1, t0, t1
+     sub            bufq, 2*(82*73-(82*3+79))
+     mov              hd, 70
+ .y_loop_ar3:
+     mov              xq, -76
++    movsx           v3d, word [bufq+xq*2-6]
++    movsx           v2d, word [bufq+xq*2-4]
++    movsx           v1d, word [bufq+xq*2-2]
+ .x_loop_ar3:
+     movu            xm0, [bufq+xq*2-82*6-6+ 0]      ; y=-3,x=[-3,+4]
+     vinserti128      m0, [bufq+xq*2-82*4-6+ 0], 1   ; y=-3/-2,x=[-3,+4]
+@@ -349,28 +372,36 @@ cglobal generate_grain_y_16bpc, 3, 9, 14, buf, fg_data, bdmax
+     paddd            m0, m3
+     vextracti128    xm2, m0, 1
+     paddd           xm0, xm1
+-    movu            xm1, [bufq+xq*2-6]        ; y=0,x=[-3,+4]
++    pmovsxwd        xm1, [bufq+xq*2]                ; noise[0..3]
+     paddd           xm0, xm2
+-.x_loop_ar3_inner:
+-    pmaddwd         xm2, xm1, xm10
+-    pshuflw         xm3, xm2, q1032
+-    paddd           xm2, xm0                ; add top
+-    paddd           xm2, xm3                ; left+cur
+-    psrldq          xm0, 4
+-    psrad           xm2, [fg_dataq+FGData.ar_coeff_shift]
+-    ; skip packssdw because we only care about one value
+-    pminsd          xm2, xm12
+-    pmaxsd          xm2, xm13
+-    pextrw  [bufq+xq*2], xm2, 0
+-    pslldq          xm2, 4
+-    psrldq          xm1, 2
+-    pblendw         xm1, xm2, 0100b
+-    inc              xq
+-    jz .x_loop_ar3_end
+-    test             xb, 3
+-    jnz .x_loop_ar3_inner
+-    jmp .x_loop_ar3
+-.x_loop_ar3_end:
++    pslld           xm1, xm10                       ; noise << shift
++    paddd           xm0, xm1                        ; top_sum + rnd + (noise << shift)
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm0
++%else
++    pextrd          t0d, xm0, k
++%endif
++    imul            v3d, c21d
++    mov             t1d, v2d
++    imul            t1d, c22d
++    add             t0d, v3d
++    add             t0d, t1d
++    mov             v3d, v2d
++    mov             v2d, v1d
++    imul            v1d, c23d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov word [bufq+xq*2+k*2], v1w
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar3
+     add            bufq, 82*2
+     dec              hd
+     jg .y_loop_ar3
+@@ -378,65 +409,134 @@ cglobal generate_grain_y_16bpc, 3, 9, 14, buf, fg_data, bdmax
+ 
+ %macro GEN_GRAIN_UV_FN 3 ; ss_name, ss_x, ss_y
+ INIT_XMM avx2
+-cglobal generate_grain_uv_%1_16bpc, 4, 11, 8, buf, bufy, fg_data, uv, bdmax
++cglobal generate_grain_uv_%1_16bpc, 4, 15, 8, buf, bufy, fg_data, uv, bdmax
++%assign uv_orig_stack_offset stack_offset
+ %define base r8-generate_grain_uv_%1_16bpc_avx2_table
+     lea              r8, [generate_grain_uv_%1_16bpc_avx2_table]
+     movifnidn    bdmaxd, bdmaxm
+-    vpbroadcastw    xm0, [fg_dataq+FGData.seed]
++    movzx          r11d, word [fg_dataq+FGData.seed]
++    movzx           r9d, word [base+pw_seed_xor+uvq*4]
++    xor            r11d, r9d
+     mov             r5d, [fg_dataq+FGData.grain_scale_shift]
+-    movq            xm1, [base+next_upperbit_mask]
+     lea             r6d, [bdmaxq+1]
+-    movq            xm4, [base+mul_bits]
+     shr             r6d, 11             ; 0 for 10bpc, 2 for 12bpc
+-    movq            xm5, [base+hmul_bits]
+     sub              r5, r6
+-    mova            xm6, [base+pb_mask]
+-    vpbroadcastd    xm2, [base+pw_seed_xor+uvq*4]
+     vpbroadcastw    xm7, [base+round+r5*2-2]
+-    pxor            xm0, xm2
+     lea              r6, [gaussian_sequence]
+ %if %2
+     mov             r7d, 73-35*%3
+     add            bufq, 44*2
+ .loop_y:
+     mov              r5, -44*2
+-%else
+-    mov              r5, -82*73*2
+-    sub            bufq, r5
+-%endif
+ .loop_x:
+-    pand            xm2, xm0, xm1
+-    psrlw           xm3, xm2, 10
+-    por             xm2, xm3            ; bits 0xf, 0x1e, 0x3c and 0x78 are set
+-    pmullw          xm2, xm4            ; bits 0x0f00 are set
+-    pmulhuw         xm0, xm5
+-    pshufb          xm3, xm6, xm2       ; set 15th bit for next 4 seeds
+-    psllq           xm2, xm3, 30
+-    por             xm2, xm3
+-    psllq           xm3, xm2, 15
+-    por             xm2, xm0            ; aggregate each bit into next seed's high bit
+-    por             xm2, xm3            ; 4 next output seeds
+-    pshuflw         xm0, xm2, q3333
+-    psrlw           xm2, 5
+-    movq            r10, xm2
+-    movzx           r9d, r10w
+-    movd            xm2, [r6+r9*2]
+-    rorx             r9, r10, 32
+-    shr            r10d, 16
++    ; 4-step parallel GPR LFSR
++    mov             r9d, r11d
++    mov            r10d, r11d
++    shr             r9d, 1
++    shr            r10d, 3
++    xor             r9d, r11d
++    mov            r12d, r11d
++    shr            r12d, 12
++    xor            r10d, r12d
++    xor             r9d, r10d
++    and             r9d, 0xf
++    shl             r9d, 16
++    or              r9d, r11d
++    mov            r11d, r9d
++    shr            r11d, 4
++
++    shr             r9d, 6
++    mov            r10d, r9d
++    and            r10d, 0x7ff
++    movd            xm2, [r6+r10*2]
++    shr             r9d, 1
++    mov            r10d, r9d
++    and            r10d, 0x7ff
+     pinsrw          xm2, [r6+r10*2], 1
+-    movzx          r10d, r9w
++    shr             r9d, 1
++    mov            r10d, r9d
++    and            r10d, 0x7ff
+     pinsrw          xm2, [r6+r10*2], 2
+-    shr             r9d, 16
++    shr             r9d, 1
+     pinsrw          xm2, [r6+r9*2], 3
+-    paddw           xm2, xm2            ; otherwise bpc=12 w/ grain_scale_shift=0
+-    pmulhrsw        xm2, xm7            ; shifts by 0, which pmulhrsw does not support
++    paddw           xm2, xm2
++    pmulhrsw        xm2, xm7
+     movq      [bufq+r5], xm2
+     add              r5, 8
+     jl .loop_x
+-%if %2
+     add            bufq, 82*2
+     dec             r7d
+     jg .loop_y
++%else
++    mov              r5, -82*73*2
++    sub            bufq, r5
++.loop_x:
++    ; 8-step (2x4) parallel GPR LFSR for 444 (82*73 = 5986, padded 8-word aligned like Y)
++    mov             r9d, r11d
++    mov            r10d, r11d
++    shr             r9d, 1
++    shr            r10d, 3
++    xor             r9d, r11d
++    mov            r12d, r11d
++    shr            r12d, 12
++    xor            r10d, r12d
++    xor             r9d, r10d
++    and             r9d, 0xf
++    shl             r9d, 16
++    or              r9d, r11d
++    mov            r11d, r9d
++    shr            r11d, 4
++
++    mov            r13d, r11d
++    mov            r14d, r11d
++    shr            r13d, 1
++    shr            r14d, 3
++    xor            r13d, r11d
++    mov            r12d, r11d
++    shr            r12d, 12
++    xor            r14d, r12d
++    xor            r13d, r14d
++    and            r13d, 0xf
++    shl            r13d, 16
++    or             r13d, r11d
++    mov            r11d, r13d
++    shr            r11d, 4
++
++    shr             r9d, 6
++    mov            r10d, r9d
++    and            r10d, 0x7ff
++    movd            xm2, [r6+r10*2]
++    shr             r9d, 1
++    mov            r10d, r9d
++    and            r10d, 0x7ff
++    pinsrw          xm2, [r6+r10*2], 1
++    shr             r9d, 1
++    mov            r10d, r9d
++    and            r10d, 0x7ff
++    pinsrw          xm2, [r6+r10*2], 2
++    shr             r9d, 1
++    pinsrw          xm2, [r6+r9*2], 3
++
++    shr            r13d, 6
++    mov            r14d, r13d
++    and            r14d, 0x7ff
++    pinsrw          xm2, [r6+r14*2], 4
++    shr            r13d, 1
++    mov            r14d, r13d
++    and            r14d, 0x7ff
++    pinsrw          xm2, [r6+r14*2], 5
++    shr            r13d, 1
++    mov            r14d, r13d
++    and            r14d, 0x7ff
++    pinsrw          xm2, [r6+r14*2], 6
++    shr            r13d, 1
++    pinsrw          xm2, [r6+r13*2], 7
++
++    paddw           xm2, xm2
++    pmulhrsw        xm2, xm7
++    movu      [bufq+r5], xm2
++    add              r5, 16
++    jl .loop_x
+ %endif
+ 
+     ; auto-regression code
+@@ -579,6 +679,7 @@ INIT_XMM avx2
+     pmovsxwd        xm3, [base+round_vals+shiftq*2-12]    ; rnd
+     vpbroadcastw    xm6, [base+hmul_bits+2+%3*2]
+     vpbroadcastd    xm3, xm3
++    movd            xm7, shiftd
+ %if %2
+     sub            bufq, 2*(82*(73-35*%3)+44-(82*3+41))
+ %else
+@@ -615,27 +716,34 @@ INIT_XMM avx2
+     punpcklwd       xm0, xm2
+     pmaddwd         xm1, xm5
+     pmaddwd         xm0, xm4
++    pmovsxwd        xm2, [bufq+xq*2]        ; noise[0..3]
+     paddd           xm1, xm3
++    pslld           xm2, xm7                ; noise << shift
+     paddd           xm0, xm1
+-.x_loop_ar1_inner:
++    paddd           xm0, xm2                ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
+     movd          val0d, xm0
+-    psrldq          xm0, 4
++%else
++    pextrd        val0d, xm0, k
++%endif
+     imul          val3d, cf3d
+     add           val3d, val0d
+     sarx          val3d, val3d, shiftd
+-    movsx         val0d, word [bufq+xq*2]
+-    add           val3d, val0d
+     cmp           val3d, maxd
+     cmovg         val3d, maxd
+     cmp           val3d, mind
+     cmovl         val3d, mind
+-    mov word [bufq+xq*2], val3w
+-    ; keep val3d in-place as left for next x iteration
+-    inc              xq
+-    jz .x_loop_ar1_end
+-    test             xb, 3
+-    jnz .x_loop_ar1_inner
+-    jmp .x_loop_ar1
++    mov word [bufq+xq*2+k*2], val3w
++%if %2 && k == 1
++    cmp              xq, -2
++    je .x_loop_ar1_end
++%endif
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar1
+ .x_loop_ar1_end:
+     add            bufq, 82*2
+     add           bufyq, 82*2<<%3
+@@ -659,29 +767,32 @@ INIT_YMM avx2
+     movd            xm7, [fg_dataq+FGData.ar_coeffs_uv+uvq+ 5]
+     pinsrb          xm7, [fg_dataq+FGData.ar_coeffs_uv+uvq+12], 4
+     pinsrb          xm7, [base+pb_1], 5
+-    pinsrw          xm7, [fg_dataq+FGData.ar_coeffs_uv+uvq+10], 3
+     movhps          xm7, [fg_dataq+FGData.ar_coeffs_uv+uvq+ 0]
+     pinsrb          xm7, [fg_dataq+FGData.ar_coeffs_uv+uvq+ 9], 13
+     pmovsxbw         m7, xm7
+-    movd            xm8, bdmaxd             ; max_grain
+     pshufd           m4, m7, q0000
+     vpbroadcastw   xm12, [base+round_vals-12+shiftq*2]
+     pshufd           m5, m7, q1111
+-    pcmpeqd         xm9, xm9
+     pshufd           m6, m7, q2222
+-    pxor            xm9, xm8                ; min_grain
+-    pshufd          xm7, xm7, q3333
+-    DEFINE_ARGS buf, bufy, fg_data, h, x
++    movd            xm7, shiftd
+ %if %2
+     vpbroadcastw   xm13, [base+hmul_bits+2+%3*2]
+     sub            bufq, 2*(82*(73-35*%3)+44-(82*3+41))
+ %else
+     sub            bufq, 2*(82*69+3)
+ %endif
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+10] ; c10
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+11] ; c11
++    mov             r4d, bdmaxd             ; max_grain
++    mov             r6d, bdmaxd
++    xor             r6d, -1                 ; min_grain
+     add           bufyq, 2*(79+82*3)
++    DEFINE_ARGS buf, bufy, h, x, max, shift, min, c10, c11, v2, v1, t0
+     mov              hd, 70-35*%3
+ .y_loop_ar2:
+     mov              xq, -(76>>%2)
++    movsx           v2d, word [bufq+xq*2-4]
++    movsx           v1d, word [bufq+xq*2-2]
+ .x_loop_ar2:
+     vbroadcasti128   m3, [bufq+xq*2-82*2-4]        ; y=-1,x=[-2,+5]
+     vinserti128      m2, m3, [bufq+xq*2-82*4-4], 1 ; y=-2,x=[-2,+5]
+@@ -704,31 +815,38 @@ INIT_YMM avx2
+     vpblendd         m2, m3, 0x0f
+     pmaddwd          m2, m6
+     paddd            m1, m0
+-    movu            xm0, [bufq+xq*2-4]      ; y=0,x=[-2,+5]
+     paddd            m2, m1
+     vextracti128    xm1, m2, 1
++    pmovsxwd        xm0, [bufq+xq*2]            ; noise[0..3]
+     paddd           xm2, xm1
+-    pshufd          xm1, xm0, q3321
+-    pmovsxwd        xm1, xm1                ; y=0,x=[0,3] in dword
+-.x_loop_ar2_inner:
+-    pmaddwd         xm3, xm7, xm0
+-    paddd           xm3, xm2
+-    psrldq          xm2, 4                  ; shift top to next pixel
+-    psrad           xm3, [fg_dataq+FGData.ar_coeff_shift]
+-    ; we do not need to packssdw since we only care about one value
+-    paddd           xm3, xm1
+-    psrldq          xm1, 4
+-    pminsd          xm3, xm8
+-    pmaxsd          xm3, xm9
+-    pextrw  [bufq+xq*2], xm3, 0
+-    psrldq          xm0, 2
+-    pslldq          xm3, 2
+-    pblendw         xm0, xm3, 00000010b
+-    inc              xq
+-    jz .x_loop_ar2_end
+-    test             xb, 3
+-    jnz .x_loop_ar2_inner
+-    jmp .x_loop_ar2
++    pslld           xm0, xm7                    ; noise << shift
++    paddd           xm2, xm0                    ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm2
++%else
++    pextrd          t0d, xm2, k
++%endif
++    imul            v2d, c10d
++    add             t0d, v2d
++    mov             v2d, v1d
++    imul            v1d, c11d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov word [bufq+xq*2+k*2], v1w
++%if %2 && k == 1
++    cmp              xq, -2
++    je .x_loop_ar2_end
++%endif
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar2
+ .x_loop_ar2_end:
+     add            bufq, 82*2
+     add           bufyq, 82*2<<%3
+@@ -738,7 +856,7 @@ INIT_YMM avx2
+ 
+ .ar3:
+ %if WIN64
+-    %assign stack_offset 32
++    %assign stack_offset uv_orig_stack_offset
+     %assign stack_size_padded 152
+     SUB             rsp, stack_size_padded
+     WIN64_PUSH_XMM 14 + %2, 8
+@@ -761,26 +879,30 @@ INIT_YMM avx2
+     pshufd           m7, m7, q3333
+     movd            xm0, [fg_dataq+FGData.ar_coeffs_uv+uvq+14]
+     pinsrb          xm0, [base+pb_1], 3
+-    pinsrd          xm0, [fg_dataq+FGData.ar_coeffs_uv+uvq+21], 1
+     pinsrd          xm0, [fg_dataq+FGData.ar_coeffs_uv+uvq+17], 2
+     pmovsxbw         m0, xm0
+-    movd           xm12, bdmaxd                 ; max_grain
+     pshufd           m8, m0, q0000
+     pshufd           m9, m0, q1111
+-    pcmpeqd        xm13, xm13
+-    punpckhqdq     xm10, xm0, xm0
+-    pxor           xm13, xm12                   ; min_grain
+-    pinsrw         xm10, [base+round_vals-10+shiftq*2], 3
+-    DEFINE_ARGS buf, bufy, fg_data, h, unused, x
++    movd           xm10, shiftd
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+21] ; c21
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+22] ; c22
++    movsx           r9d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+23] ; c23
++    mov             r6d, bdmaxd
++    xor             r6d, -1                                         ; min_grain
++    mov             r4d, bdmaxd                                     ; max_grain
+ %if %2
+     sub            bufq, 2*(82*(73-35*%3)+44-(82*3+41))
+ %else
+     sub            bufq, 2*(82*69+3)
+ %endif
+     add           bufyq, 2*(79+82*3)
++    DEFINE_ARGS buf, bufy, h, x, max, shift, min, c21, c22, c23, v3, v2, v1, t0, t1
+     mov              hd, 70-35*%3
+ .y_loop_ar3:
+     mov              xq, -(76>>%2)
++    movsx           v3d, word [bufq+xq*2-6]
++    movsx           v2d, word [bufq+xq*2-4]
++    movsx           v1d, word [bufq+xq*2-2]
+ .x_loop_ar3:
+     movu            xm2, [bufq+xq*2-82*6-6+ 0]    ; y=-3,x=[-3,+4]
+     vinserti128      m2, [bufq+xq*2-82*4-6+ 0], 1 ; y=-3/-2,x=[-3,+4]
+@@ -820,29 +942,42 @@ INIT_YMM avx2
+     punpcklwd        m2, m3                       ; y=-1,x=[-3/-2,-2/-1,-1/+0,+0/+1]
+     pmaddwd          m2, m8                       ;      x=[+0/+1,+1/+2,+2/+3,+3/+4]
+     paddd            m0, m1
+-    movu            xm1, [bufq+xq*2-6]            ; y=0,x=[-3,+4]
+     paddd            m0, m2
+     vextracti128    xm2, m0, 1
++    pmovsxwd        xm1, [bufq+xq*2]              ; noise[0..3]
+     paddd           xm0, xm2
+-.x_loop_ar3_inner:
+-    pmaddwd         xm2, xm1, xm10
+-    pshuflw         xm3, xm2, q1032
+-    paddd           xm2, xm0                      ; add top
+-    paddd           xm2, xm3                      ; left+cur
+-    psrldq          xm0, 4
+-    psrad           xm2, [fg_dataq+FGData.ar_coeff_shift]
+-    psrldq          xm1, 2
+-    ; no need to packssdw since we only care about one value
+-    pminsd          xm2, xm12
+-    pmaxsd          xm2, xm13
+-    pextrw  [bufq+xq*2], xm2, 0
+-    pslldq          xm2, 4
+-    pblendw         xm1, xm2, 00000100b
+-    inc              xq
+-    jz .x_loop_ar3_end
+-    test             xb, 3
+-    jnz .x_loop_ar3_inner
+-    jmp .x_loop_ar3
++    pslld           xm1, xm10                     ; noise << shift
++    paddd           xm0, xm1                      ; top_sum + rnd + luma + (noise << shift)
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm0
++%else
++    pextrd          t0d, xm0, k
++%endif
++    imul            v3d, c21d
++    mov             t1d, v2d
++    imul            t1d, c22d
++    add             t0d, v3d
++    add             t0d, t1d
++    mov             v3d, v2d
++    mov             v2d, v1d
++    imul            v1d, c23d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov word [bufq+xq*2+k*2], v1w
++%if %2 && k == 1
++    cmp              xq, -2
++    je .x_loop_ar3_end
++%endif
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar3
+ .x_loop_ar3_end:
+     add            bufq, 82*2
+     add           bufyq, 82*2<<%3
+diff --git a/src/x86/filmgrain_avx2.asm b/src/x86/filmgrain_avx2.asm
+index 91d8ca5..0d4735d 100644
+--- a/src/x86/filmgrain_avx2.asm
++++ b/src/x86/filmgrain_avx2.asm
+@@ -78,68 +78,79 @@ JMP_TABLE generate_grain_uv_444, avx2, 0, 1, 2, 3
+ SECTION .text
+ 
+ INIT_YMM avx2
+-cglobal generate_grain_y_8bpc, 2, 9, 8, buf, fg_data
++cglobal generate_grain_y_8bpc, 2, 15, 8, buf, fg_data
+ %define base r4-generate_grain_y_8bpc_avx2_table
+     lea              r4, [generate_grain_y_8bpc_avx2_table]
+-    vpbroadcastw    xm0, [fg_dataq+FGData.seed]
++    movzx           r9d, word [fg_dataq+FGData.seed]
+     mov             r6d, [fg_dataq+FGData.grain_scale_shift]
+-    movq            xm1, [base+next_upperbit_mask]
+     movsxd           r5, [fg_dataq+FGData.ar_coeff_lag]
+-    movq            xm4, [base+mul_bits]
+-    movq            xm5, [base+hmul_bits]
+     mov              r7, -73*82
+-    mova            xm6, [base+pb_mask]
+     sub            bufq, r7
+     vpbroadcastw    xm7, [base+round+r6*2]
+     lea              r6, [gaussian_sequence]
+     movsxd           r5, [r4+r5*4]
+ .loop:
+-    pand            xm2, xm0, xm1
+-    psrlw           xm3, xm2, 10
+-    por             xm2, xm3            ; bits 0xf, 0x1e, 0x3c and 0x78 are set
+-    pmullw          xm2, xm4            ; bits 0x0f00 are set
+-    pmulhuw         xm0, xm5
+-    pshufb          xm3, xm6, xm2       ; set 15th bit for next 4 seeds
+-    psllq           xm2, xm3, 30
+-    por             xm2, xm3
+-    psllq           xm3, xm2, 15
+-    por             xm2, xm0            ; aggregate each bit into next seed's high bit
+-    por             xm3, xm2            ; 4 next output seeds
+-    pshuflw         xm0, xm3, q3333
+-    psrlw           xm3, 5
+-    pand            xm2, xm0, xm1
+-    movq             r2, xm3
+-    psrlw           xm3, xm2, 10
+-    por             xm2, xm3
+-    pmullw          xm2, xm4
+-    pmulhuw         xm0, xm5
+-    movzx           r3d, r2w
+-    pshufb          xm3, xm6, xm2
+-    psllq           xm2, xm3, 30
+-    por             xm2, xm3
+-    psllq           xm3, xm2, 15
+-    por             xm0, xm2
++    ; 4-step parallel GPR LFSR (step 0..3)
++    mov             r2d, r9d
++    mov             r3d, r9d
++    shr             r2d, 1
++    shr             r3d, 3
++    xor             r2d, r9d
++    mov             r8d, r9d
++    shr             r8d, 12
++    xor             r3d, r8d
++    xor             r2d, r3d
++    and             r2d, 0xf
++    shl             r2d, 16
++    or              r2d, r9d
++    mov             r9d, r2d
++    shr             r9d, 4
++    ; 4-step parallel GPR LFSR (step 4..7)
++    mov            r10d, r9d
++    mov            r11d, r9d
++    shr            r10d, 1
++    shr            r11d, 3
++    xor            r10d, r9d
++    mov            r12d, r9d
++    shr            r12d, 12
++    xor            r11d, r12d
++    xor            r10d, r11d
++    and            r10d, 0xf
++    shl            r10d, 16
++    or             r10d, r9d
++    mov             r9d, r10d
++    shr             r9d, 4
++
++    shr             r2d, 6
++    mov             r3d, r2d
++    and             r3d, 0x7ff
+     movd            xm2, [r6+r3*2]
+-    rorx             r3, r2, 32
+-    por             xm3, xm0
+-    shr             r2d, 16
+-    pinsrw          xm2, [r6+r2*2], 1
+-    pshuflw         xm0, xm3, q3333
+-    movzx           r2d, r3w
+-    psrlw           xm3, 5
+-    pinsrw          xm2, [r6+r2*2], 2
+-    shr             r3d, 16
+-    movq             r2, xm3
+-    pinsrw          xm2, [r6+r3*2], 3
+-    movzx           r3d, r2w
+-    pinsrw          xm2, [r6+r3*2], 4
+-    rorx             r3, r2, 32
+-    shr             r2d, 16
+-    pinsrw          xm2, [r6+r2*2], 5
+-    movzx           r2d, r3w
+-    pinsrw          xm2, [r6+r2*2], 6
+-    shr             r3d, 16
+-    pinsrw          xm2, [r6+r3*2], 7
++    shr             r2d, 1
++    mov             r3d, r2d
++    and             r3d, 0x7ff
++    pinsrw          xm2, [r6+r3*2], 1
++    shr             r2d, 1
++    mov             r3d, r2d
++    and             r3d, 0x7ff
++    pinsrw          xm2, [r6+r3*2], 2
++    shr             r2d, 1
++    pinsrw          xm2, [r6+r2*2], 3
++
++    shr            r10d, 6
++    mov            r11d, r10d
++    and            r11d, 0x7ff
++    pinsrw          xm2, [r6+r11*2], 4
++    shr            r10d, 1
++    mov            r11d, r10d
++    and            r11d, 0x7ff
++    pinsrw          xm2, [r6+r11*2], 5
++    shr            r10d, 1
++    mov            r11d, r10d
++    and            r11d, 0x7ff
++    pinsrw          xm2, [r6+r11*2], 6
++    shr            r10d, 1
++    pinsrw          xm2, [r6+r10*2], 7
++
+     pmulhrsw        xm2, xm7
+     packsswb        xm2, xm2
+     movq      [bufq+r7], xm2
+@@ -159,6 +170,7 @@ cglobal generate_grain_y_8bpc, 2, 9, 8, buf, fg_data
+     DEFINE_ARGS buf, h, cf3, shift, val3, min, max, x, val0
+     pinsrb          xm5, [base+pb_1], 3
+     vpbroadcastw    xm3, [base+round_vals+shiftq*2-12]    ; rnd
++    movd            xm6, shiftd
+     pmovsxbw        xm5, xm5
+     pshufd          xm4, xm5, q0000
+     pshufd          xm5, xm5, q1111
+@@ -175,27 +187,29 @@ cglobal generate_grain_y_8bpc, 2, 9, 8, buf, fg_data
+     punpckhwd       xm1, xm3
+     pmaddwd         xm0, xm4
+     pmaddwd         xm1, xm5
++    pmovsxbd        xm7, [bufq+xq]          ; noise[0..3]
+     paddd           xm0, xm1
+-.x_loop_ar1_inner:
++    pslld           xm7, xm6                ; noise << shift
++    paddd           xm0, xm7                ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
+     movd          val0d, xm0
+-    psrldq          xm0, 4
++%else
++    pextrd        val0d, xm0, k
++%endif
+     imul          val3d, cf3d
+     add           val3d, val0d
+-    movsx         val0d, byte [bufq+xq]
+     sarx          val3d, val3d, shiftd
+-    add           val3d, val0d
+     cmp           val3d, maxd
+-    cmovns        val3d, maxd
++    cmovg         val3d, maxd
+     cmp           val3d, mind
+-    cmovs         val3d, mind
+-    mov       [bufq+xq], val3b
+-    ; keep val3d in-place as left for next x iteration
+-    inc              xq
+-    jz .x_loop_ar1_end
+-    test             xb, 3
+-    jnz .x_loop_ar1_inner
+-    jmp .x_loop_ar1
+-.x_loop_ar1_end:
++    cmovl         val3d, mind
++    mov  byte [bufq+xq+k], val3b
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar1
+     add            bufq, 82
+     dec              hd
+     jg .y_loop_ar1
+@@ -213,7 +227,6 @@ cglobal generate_grain_y_8bpc, 2, 9, 8, buf, fg_data
+     pmovsxbw        xm7, [fg_dataq+FGData.ar_coeffs_y+0]    ; cf0-7
+     movd            xm9, [fg_dataq+FGData.ar_coeffs_y+8]    ; cf8-11
+     vpbroadcastd   xm10, [base+round_vals-14+r6*2]
+-    movd           xm11, [base+byte_blend+1]
+     pmovsxbw        xm9, xm9
+     pshufd          xm4, xm7, q0000
+     mova           xm12, [base+gen_shufA]
+@@ -225,11 +238,18 @@ cglobal generate_grain_y_8bpc, 2, 9, 8, buf, fg_data
+     mova           xm15, [base+gen_shufD]
+     pshufd          xm8, xm9, q0000
+     psrld          xm10, 16
+-    pshufd          xm9, xm9, q1111
++    movd            xm9, r6d                                ; shift
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_y+10] ; c10
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_y+11] ; c11
++    mov             r4d, 127                                ; max
++    mov             r5d, -128                               ; min
+     sub            bufq, 82*73-(82*3+79)
++    DEFINE_ARGS buf, _, h, x, max, min, shift, c10, c11, v2, v1, t0
+     mov              hd, 70
+ .y_loop_ar2:
+     mov              xq, -76
++    movsx           v2d, byte [bufq+xq-2]
++    movsx           v1d, byte [bufq+xq-1]
+ .x_loop_ar2:
+     pmovsxbw        xm0, [bufq+xq-82*2-2]   ; y=-2,x=[-2,+5]
+     pmovsxbw        xm1, [bufq+xq-82*1-2]   ; y=-1,x=[-2,+5]
+@@ -248,28 +268,32 @@ cglobal generate_grain_y_8bpc, 2, 9, 8, buf, fg_data
+     paddd           xm2, xm10
+     paddd           xm2, xm3
+     paddd           xm0, xm1
++    pmovsxbd        xm1, [bufq+xq]          ; noise[0..3]
+     paddd           xm2, xm0
+-    movq            xm0, [bufq+xq-2]        ; y=0,x=[-2,+5]
+-.x_loop_ar2_inner:
+-    pmovsxbw        xm1, xm0
+-    pmaddwd         xm3, xm9, xm1
+-    psrldq          xm1, 4                  ; y=0,x=0
+-    paddd           xm3, xm2
+-    psrldq          xm2, 4                  ; shift top to next pixel
+-    psrad           xm3, [fg_dataq+FGData.ar_coeff_shift]
+-    ; don't packssdw since we only care about one value
+-    paddw           xm3, xm1
+-    packsswb        xm3, xm3
+-    pextrb    [bufq+xq], xm3, 0
+-    pslldq          xm3, 2
+-    vpblendvb       xm0, xm3, xm11
+-    psrldq          xm0, 1
+-    inc              xq
+-    jz .x_loop_ar2_end
+-    test             xb, 3
+-    jnz .x_loop_ar2_inner
+-    jmp .x_loop_ar2
+-.x_loop_ar2_end:
++    pslld           xm1, xm9                ; noise << shift
++    paddd           xm2, xm1                ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm2
++%else
++    pextrd          t0d, xm2, k
++%endif
++    imul            v2d, c10d
++    add             t0d, v2d
++    mov             v2d, v1d
++    imul            v1d, c11d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov  byte [bufq+xq+k], v1b
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar2
+     add            bufq, 82
+     dec              hd
+     jg .y_loop_ar2
+@@ -277,6 +301,7 @@ cglobal generate_grain_y_8bpc, 2, 9, 8, buf, fg_data
+ 
+ INIT_YMM avx2
+ .ar3:
++    DEFINE_ARGS buf, fg_data
+ %if WIN64
+     ALLOC_STACK   16*14
+     %assign stack_size stack_size - 16*4
+@@ -285,7 +310,6 @@ INIT_YMM avx2
+     ALLOC_STACK   16*12
+ %endif
+     mov             r6d, [fg_dataq+FGData.ar_coeff_shift]
+-    movd           xm11, [base+byte_blend]
+     pmovsxbw         m1, [fg_dataq+FGData.ar_coeffs_y+ 0]   ; cf0-15
+     pmovsxbw        xm2, [fg_dataq+FGData.ar_coeffs_y+16]   ; cf16-23
+     pshufd           m0, m1, q0000
+@@ -300,20 +324,27 @@ INIT_YMM avx2
+     mova    [rsp+16* 8], xm0
+     pshufd          xm0, xm2, q1111
+     mova    [rsp+16* 9], xm0
+-    psrldq          xm7, xm2, 10
+     mova             m8, [base+gen_shufA]
+     pinsrw          xm2, [base+pw_1], 5
+     mova             m9, [base+gen_shufC]
+     pshufd          xm2, xm2, q2222
+     movu            m10, [base+gen_shufE]
+     vpbroadcastw    xm6, [base+round_vals-12+r6*2]
+-    pinsrw          xm7, [base+round_vals+r6*2-10], 3
+     mova    [rsp+16*10], xm2
+-    DEFINE_ARGS buf, fg_data, h, x
++    movd            xm7, r6d                                ; shift
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_y+21] ; c21
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_y+22] ; c22
++    movsx           r9d, byte [fg_dataq+FGData.ar_coeffs_y+23] ; c23
++    mov             r4d, 127                                ; max
++    mov             r5d, -128                               ; min
++    DEFINE_ARGS buf, h, x, t0, max, min, shift, c21, c22, c23, v3, v2, v1
+     sub            bufq, 82*73-(82*3+79)
+     mov              hd, 70
+ .y_loop_ar3:
+     mov              xq, -76
++    movsx           v3d, byte [bufq+xq-3]
++    movsx           v2d, byte [bufq+xq-2]
++    movsx           v1d, byte [bufq+xq-1]
+ .x_loop_ar3:
+     movu            xm5, [bufq+xq-82*3-3]    ; y=-3,x=[-3,+12]
+     vinserti128      m5, [bufq+xq-82*2-3], 1 ; y=-2,x=[-3,+12]
+@@ -350,30 +381,37 @@ INIT_YMM avx2
+     pmaddwd         xm4, [rsp+16*10]
+     vextracti128    xm3, m0, 1
+     paddd           xm0, xm1
+-    movq            xm1, [bufq+xq-3]        ; y=0,x=[-3,+4]
++    pmovsxbd        xm1, [bufq+xq]          ; noise[0..3]
+     paddd           xm2, xm4
+     paddd           xm0, xm2
++    pslld           xm1, xm7                ; noise << shift
+     paddd           xm0, xm3
+-.x_loop_ar3_inner:
+-    pmovsxbw        xm2, xm1
+-    pmaddwd         xm2, xm7
+-    pshufd          xm3, xm2, q1111
+-    paddd           xm2, xm0                ; add top
+-    paddd           xm2, xm3                ; left+cur
+-    psrldq          xm0, 4
+-    psrad           xm2, [fg_dataq+FGData.ar_coeff_shift]
+-    ; don't packssdw since we only care about one value
+-    packsswb        xm2, xm2
+-    pextrb    [bufq+xq], xm2, 0
+-    pslldq          xm2, 3
+-    vpblendvb       xm1, xm2, xm11
+-    psrldq          xm1, 1
+-    inc              xq
+-    jz .x_loop_ar3_end
+-    test             xb, 3
+-    jnz .x_loop_ar3_inner
+-    jmp .x_loop_ar3
+-.x_loop_ar3_end:
++    paddd           xm0, xm1                ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm0
++%else
++    pextrd          t0d, xm0, k
++%endif
++    imul            v3d, c21d
++    add             t0d, v3d
++    mov             v3d, v2d
++    imul            v2d, c22d
++    add             t0d, v2d
++    mov             v2d, v1d
++    imul            v1d, c23d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov  byte [bufq+xq+k], v1b
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar3
+     add            bufq, 82
+     dec              hd
+     jg .y_loop_ar3
+@@ -381,61 +419,127 @@ INIT_YMM avx2
+ 
+ %macro GEN_GRAIN_UV_FN 3 ; ss_name, ss_x, ss_y
+ INIT_XMM avx2
+-cglobal generate_grain_uv_%1_8bpc, 4, 10, 16, buf, bufy, fg_data, uv
++cglobal generate_grain_uv_%1_8bpc, 4, 15, 16, buf, bufy, fg_data, uv
+ %define base r4-generate_grain_uv_%1_8bpc_avx2_table
+     lea              r4, [generate_grain_uv_%1_8bpc_avx2_table]
+-    vpbroadcastw    xm0, [fg_dataq+FGData.seed]
++    movzx          r10d, word [fg_dataq+FGData.seed]
++    movzx           r8d, word [base+pw_seed_xor+uvq*4]
++    xor            r10d, r8d
+     mov             r6d, [fg_dataq+FGData.grain_scale_shift]
+-    movq            xm1, [base+next_upperbit_mask]
+-    movq            xm4, [base+mul_bits]
+-    movq            xm5, [base+hmul_bits]
+-    mova            xm6, [base+pb_mask]
+     vpbroadcastw    xm7, [base+round+r6*2]
+-    vpbroadcastd    xm2, [base+pw_seed_xor+uvq*4]
+-    pxor            xm0, xm2
+     lea              r6, [gaussian_sequence]
+ %if %2
+     mov             r7d, 73-35*%3
+     add            bufq, 44
+ .loop_y:
+     mov              r5, -44
+-%else
+-    mov              r5, -73*82
+-    sub            bufq, r5
+-%endif
+ .loop:
+-    pand            xm2, xm0, xm1
+-    psrlw           xm3, xm2, 10
+-    por             xm2, xm3            ; bits 0xf, 0x1e, 0x3c and 0x78 are set
+-    pmullw          xm2, xm4            ; bits 0x0f00 are set
+-    pmulhuw         xm0, xm5
+-    pshufb          xm3, xm6, xm2       ; set 15th bit for next 4 seeds
+-    psllq           xm2, xm3, 30
+-    por             xm2, xm3
+-    psllq           xm3, xm2, 15
+-    por             xm2, xm0            ; aggregate each bit into next seed's high bit
+-    por             xm2, xm3            ; 4 next output seeds
+-    pshuflw         xm0, xm2, q3333
+-    psrlw           xm2, 5
+-    movq             r8, xm2
+-    movzx           r9d, r8w
++    mov             r8d, r10d
++    mov             r9d, r10d
++    shr             r8d, 1
++    shr             r9d, 3
++    xor             r8d, r10d
++    mov            r11d, r10d
++    shr            r11d, 12
++    xor             r9d, r11d
++    xor             r8d, r9d
++    and             r8d, 0xf
++    shl             r8d, 16
++    or              r8d, r10d
++    mov            r10d, r8d
++    shr            r10d, 4
++
++    shr             r8d, 6
++    mov             r9d, r8d
++    and             r9d, 0x7ff
+     movd            xm2, [r6+r9*2]
+-    rorx             r9, r8, 32
+-    shr             r8d, 16
+-    pinsrw          xm2, [r6+r8*2], 1
+-    movzx           r8d, r9w
+-    pinsrw          xm2, [r6+r8*2], 2
+-    shr             r9d, 16
+-    pinsrw          xm2, [r6+r9*2], 3
++    shr             r8d, 1
++    mov             r9d, r8d
++    and             r9d, 0x7ff
++    pinsrw          xm2, [r6+r9*2], 1
++    shr             r8d, 1
++    mov             r9d, r8d
++    and             r9d, 0x7ff
++    pinsrw          xm2, [r6+r9*2], 2
++    shr             r8d, 1
++    pinsrw          xm2, [r6+r8*2], 3
+     pmulhrsw        xm2, xm7
+     packsswb        xm2, xm2
+     movd      [bufq+r5], xm2
+     add              r5, 4
+     jl .loop
+-%if %2
+     add            bufq, 82
+     dec             r7d
+     jg .loop_y
++%else
++    mov              r5, -73*82
++    sub            bufq, r5
++.loop:
++    mov             r8d, r10d
++    mov             r9d, r10d
++    shr             r8d, 1
++    shr             r9d, 3
++    xor             r8d, r10d
++    mov            r11d, r10d
++    shr            r11d, 12
++    xor             r9d, r11d
++    xor             r8d, r9d
++    and             r8d, 0xf
++    shl             r8d, 16
++    or              r8d, r10d
++    mov            r10d, r8d
++    shr            r10d, 4
++
++    mov            r12d, r10d
++    mov            r13d, r10d
++    shr            r12d, 1
++    shr            r13d, 3
++    xor            r12d, r10d
++    mov            r14d, r10d
++    shr            r14d, 12
++    xor            r13d, r14d
++    xor            r12d, r13d
++    and            r12d, 0xf
++    shl            r12d, 16
++    or             r12d, r10d
++    mov            r10d, r12d
++    shr            r10d, 4
++
++    shr             r8d, 6
++    mov             r9d, r8d
++    and             r9d, 0x7ff
++    movd            xm2, [r6+r9*2]
++    shr             r8d, 1
++    mov             r9d, r8d
++    and             r9d, 0x7ff
++    pinsrw          xm2, [r6+r9*2], 1
++    shr             r8d, 1
++    mov             r9d, r8d
++    and             r9d, 0x7ff
++    pinsrw          xm2, [r6+r9*2], 2
++    shr             r8d, 1
++    pinsrw          xm2, [r6+r8*2], 3
++
++    shr            r12d, 6
++    mov            r13d, r12d
++    and            r13d, 0x7ff
++    pinsrw          xm2, [r6+r13*2], 4
++    shr            r12d, 1
++    mov            r13d, r12d
++    and            r13d, 0x7ff
++    pinsrw          xm2, [r6+r13*2], 5
++    shr            r12d, 1
++    mov            r13d, r12d
++    and            r13d, 0x7ff
++    pinsrw          xm2, [r6+r13*2], 6
++    shr            r12d, 1
++    pinsrw          xm2, [r6+r12*2], 7
++
++    pmulhrsw        xm2, xm7
++    packsswb        xm2, xm2
++    movq      [bufq+r5], xm2
++    add              r5, 8
++    jl .loop
+ %endif
+ 
+     ; auto-regression code
+@@ -590,6 +694,7 @@ INIT_XMM avx2
+     vpbroadcastw    xm6, [base+hmul_bits+2+%3*2]
+ %endif
+     vpbroadcastd    xm3, xm3
++    movd           xm10, shiftd
+ %if %2
+     sub            bufq, 82*(73-35*%3)+44-(82*3+41)
+ %else
+@@ -626,28 +731,34 @@ INIT_XMM avx2
+     punpcklwd       xm1, xm8
+     pmaddwd         xm0, xm4
+     pmaddwd         xm1, xm5
++    pmovsxbd        xm2, [bufq+xq]          ; noise[0..3]
+     paddd           xm0, xm1
++    pslld           xm2, xm10               ; noise << shift
+     paddd           xm0, xm3
+-.x_loop_ar1_inner:
++    paddd           xm0, xm2                ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
+     movd          val0d, xm0
+-    psrldq          xm0, 4
++%else
++    pextrd        val0d, xm0, k
++%endif
+     imul          val3d, cf3d
+     add           val3d, val0d
+     sarx          val3d, val3d, shiftd
+-    movsx         val0d, byte [bufq+xq]
+-    add           val3d, val0d
+     cmp           val3d, maxd
+-    cmovns        val3d, maxd
++    cmovg         val3d, maxd
+     cmp           val3d, mind
+-    cmovs         val3d, mind
+-    mov  byte [bufq+xq], val3b
+-    ; keep val3d in-place as left for next x iteration
+-    inc              xq
+-    jz .x_loop_ar1_end
+-    test             xq, 3
+-    jnz .x_loop_ar1_inner
+-    jmp .x_loop_ar1
+-
++    cmovl         val3d, mind
++    mov  byte [bufq+xq+k], val3b
++%if %2 && k == 1
++    cmp              xq, -2
++    je .x_loop_ar1_end
++%endif
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar1
+ .x_loop_ar1_end:
+     add            bufq, 82
+     add           bufyq, 82<<%3
+@@ -667,24 +778,29 @@ INIT_XMM avx2
+     vpbroadcastw   xm12, [base+hmul_bits+2+%3*2]
+     vpbroadcastd   xm11, [base+pb_1]
+ %endif
+-    DEFINE_ARGS buf, bufy, fg_data, h, unused, x
+     pshufd          xm4, xm7, q0000
+     pshufd          xm5, xm7, q3333
+     pshufd          xm6, xm7, q1111
+     pshufd          xm7, xm7, q2222
+     pshufd          xm8, xm0, q0000
+-    pshufd          xm9, xm0, q1111
+     pshufd         xm10, xm0, q2222
++    movd            xm9, shiftd
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+10] ; c10
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+11] ; c11
++    mov             r9d, 127                                        ; max
++    mov            r10d, -128                                       ; min
+ %if %2
+     sub            bufq, 82*(73-35*%3)+44-(82*3+41)
+ %else
+     sub            bufq, 82*70-(82-3)
+ %endif
+     add           bufyq, 79+82*3
++    DEFINE_ARGS buf, bufy, h, x, base_r, shift, t0, c10, c11, max, min, v2, v1
+     mov              hd, 70-35*%3
+ .y_loop_ar2:
+     mov              xq, -(76>>%2)
+-
++    movsx           v2d, byte [bufq+xq-2]
++    movsx           v1d, byte [bufq+xq-1]
+ .x_loop_ar2:
+     pmovsxbw        xm0, [bufq+xq-82*2-2]   ; y=-2,x=[-2,+5]
+     pmovsxbw        xm1, [bufq+xq-82*1-2]   ; y=-1,x=[-2,+5]
+@@ -698,12 +814,11 @@ INIT_XMM avx2
+     punpckhqdq      xm0, xm0                 ; y=-2,x=[+2,+5]
+     punpcklwd       xm0, xm1
+     pmaddwd         xm0, xm7
+-    pshufb          xm1, [gen_shufD]
++    pshufb          xm1, [base+gen_shufD]
+     pmaddwd         xm1, xm8
+     paddd           xm2, xm3
+     paddd           xm0, xm1
+     paddd           xm2, xm0
+-
+ %if %2
+     movq            xm0, [bufyq+xq*2]
+ %if %3
+@@ -720,27 +835,36 @@ INIT_XMM avx2
+ %endif
+     punpcklwd       xm0, xm13
+     pmaddwd         xm0, xm10
++    pmovsxbd        xm1, [bufq+xq]          ; noise[0..3]
+     paddd           xm2, xm0
+-
+-    movq            xm0, [bufq+xq-2]        ; y=0,x=[-2,+5]
+-.x_loop_ar2_inner:
+-    pmovsxbw        xm0, xm0
+-    pmaddwd         xm3, xm0, xm9
+-    psrldq          xm0, 2
+-    paddd           xm3, xm2
+-    psrldq          xm2, 4                  ; shift top to next pixel
+-    psrad           xm3, [fg_dataq+FGData.ar_coeff_shift]
+-    pslldq          xm3, 2
+-    paddw           xm3, xm0
+-    pblendw         xm0, xm3, 00000010b
+-    packsswb        xm0, xm0
+-    pextrb    [bufq+xq], xm0, 1
+-    inc              xq
+-    jz .x_loop_ar2_end
+-    test             xb, 3
+-    jnz .x_loop_ar2_inner
+-    jmp .x_loop_ar2
+-
++    pslld           xm1, xm9                ; noise << shift
++    paddd           xm2, xm1                ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm2
++%else
++    pextrd          t0d, xm2, k
++%endif
++    imul            v2d, c10d
++    add             t0d, v2d
++    mov             v2d, v1d
++    imul            v1d, c11d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov  byte [bufq+xq+k], v1b
++%if %2 && k == 1
++    cmp              xq, -2
++    je .x_loop_ar2_end
++%endif
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar2
+ .x_loop_ar2_end:
+     add            bufq, 82
+     add           bufyq, 82<<%3
+@@ -756,7 +880,6 @@ INIT_YMM avx2
+     pmovsxbw         m0, [fg_dataq+FGData.ar_coeffs_uv+uvq+ 0] ; cf0-15
+     pmovsxbw        xm1, [fg_dataq+FGData.ar_coeffs_uv+uvq+16] ; cf16-23
+     vpbroadcastb    xm2, [fg_dataq+FGData.ar_coeffs_uv+uvq+24] ; cf24 [luma]
+-    movd           xm13, [base+round_vals-10+shiftq*2]
+     vpbroadcastd   xm14, [base+round_vals-14+shiftq*2]
+     pshufd           m6, m0, q0000
+     pshufd           m7, m0, q1111
+@@ -766,24 +889,32 @@ INIT_YMM avx2
+     pshufd         xm11, xm1, q1111
+     pshufhw        xm12, xm1, q0000
+     psraw           xm2, 8
+-    palignr        xm13, xm1, 10
+     punpckhwd      xm12, xm2                     ; interleave luma cf
+     psrld          xm14, 16
+-    DEFINE_ARGS buf, bufy, fg_data, h, unused, x
++    movd           xm13, shiftd
+ %if %2
+     vpbroadcastw   xm15, [base+hmul_bits+2+%3*2]
+     sub            bufq, 82*(73-35*%3)+44-(82*3+41)
+ %else
+     sub            bufq, 82*70-(82-3)
+ %endif
++    movsx           r7d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+21] ; c21
++    movsx           r8d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+22] ; c22
++    movsx           r9d, byte [fg_dataq+FGData.ar_coeffs_uv+uvq+23] ; c23
++    mov            r10d, 127                                        ; max
++    mov            r11d, -128                                       ; min
+     add           bufyq, 79+82*3
++    DEFINE_ARGS buf, bufy, h, x, base_r, shift, t0, c21, c22, c23, max, min, v3, v2, v1
+     mov              hd, 70-35*%3
+ .y_loop_ar3:
+     mov              xq, -(76>>%2)
++    movsx           v3d, byte [bufq+xq-3]
++    movsx           v2d, byte [bufq+xq-2]
++    movsx           v1d, byte [bufq+xq-1]
+ .x_loop_ar3:
+     vbroadcasti128   m3, [bufq+xq-82*2-3]         ; y=-2,x=[-3,+12
+     palignr         xm1, xm3, [bufq+xq-82*3-9], 6 ; y=-3,x=[-3,+12]
+-    vbroadcasti128   m4, [bufq+xq-82*1-3]    ; y=-1,x=[-3,+12]
++    vbroadcasti128   m4, [bufq+xq-82*1-3]         ; y=-1,x=[-3,+12]
+     vpblendd         m3, m1, 0x0f
+     pxor             m0, m0
+     pcmpgtb          m2, m0, m3
+@@ -828,31 +959,43 @@ INIT_YMM avx2
+ %endif
+     punpcklwd       xm4, xm1
+     pmaddwd         xm4, xm12
+-    movq            xm1, [bufq+xq-3]        ; y=0,x=[-3,+4]
++    pmovsxbd        xm1, [bufq+xq]          ; noise[0..3]
+     vextracti128    xm2, m0, 1
+     paddd           xm0, xm14
+     paddd           xm3, xm4
++    pslld           xm1, xm13               ; noise << shift
+     paddd           xm0, xm3
+     paddd           xm0, xm2
+-.x_loop_ar3_inner:
+-    pmovsxbw        xm1, xm1
+-    pmaddwd         xm2, xm13, xm1
+-    pshuflw         xm3, xm2, q1032
+-    paddd           xm2, xm0                ; add top
+-    paddd           xm2, xm3                ; left+cur
+-    psrldq          xm0, 4
+-    psrad           xm2, [fg_dataq+FGData.ar_coeff_shift]
+-    psrldq          xm1, 2
+-    ; don't packssdw, we only care about one value
+-    punpckldq       xm2, xm2
+-    pblendw         xm1, xm2, 0100b
+-    packsswb        xm1, xm1
+-    pextrb    [bufq+xq], xm1, 2
+-    inc              xq
+-    jz .x_loop_ar3_end
+-    test             xb, 3
+-    jnz .x_loop_ar3_inner
+-    jmp .x_loop_ar3
++    paddd           xm0, xm1                ; pre-folded off critical path!
++%assign k 0
++%rep 4
++%if k == 0
++    movd            t0d, xm0
++%else
++    pextrd          t0d, xm0, k
++%endif
++    imul            v3d, c21d
++    add             t0d, v3d
++    mov             v3d, v2d
++    imul            v2d, c22d
++    add             t0d, v2d
++    mov             v2d, v1d
++    imul            v1d, c23d
++    add             v1d, t0d
++    sarx            v1d, v1d, shiftd
++    cmp             v1d, maxd
++    cmovg           v1d, maxd
++    cmp             v1d, mind
++    cmovl           v1d, mind
++    mov  byte [bufq+xq+k], v1b
++%if %2 && k == 1
++    cmp              xq, -2
++    je .x_loop_ar3_end
++%endif
++%assign k k+1
++%endrep
++    add              xq, 4
++    jnz .x_loop_ar3
+ .x_loop_ar3_end:
+     add            bufq, 82
+     add           bufyq, 82<<%3

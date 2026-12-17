@@ -1,0 +1,922 @@
+diff --git a/src/x86/cdef16_avx2.asm b/src/x86/cdef16_avx2.asm
+index 4c8d3bc..229df0d 100644
+--- a/src/x86/cdef16_avx2.asm
++++ b/src/x86/cdef16_avx2.asm
+@@ -54,6 +54,14 @@ dir_shift:  times 2 dw 0x4000
+ 
+ pw_2048:    times 2 dw 2048
+ pw_m16384:  times 2 dw -16384
++shift_mul_lut: dw 0, 32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2
++dy_sign_lut:   db 32, 32, 32, -32, -32, 32, 32, -32
++ALIGN 32
++perm_left_01:  dd 0, 0, 0, 0, 1, 1, 1, 1
++perm_left_23:  dd 2, 2, 2, 2, 3, 3, 3, 3
++perm_left_45:  dd 4, 4, 4, 4, 5, 5, 5, 5
++perm_left_67:  dd 6, 6, 6, 6, 7, 7, 7, 7
++right_mask_lut: dq 0x00000000ffffffff, 0xffffffffffffffff
+ 
+ cextern cdef_dir_8bpc_avx2.main
+ 
+@@ -759,103 +767,814 @@ cglobal cdef_filter_4x8_16bpc, 5, 10, 9, 16*14, dst, stride, left, top, bot, \
+ .padding_done:
+     CDEF_FILTER      4, 8
+ 
+-cglobal cdef_filter_8x8_16bpc, 5, 9, 9, 32*13, dst, stride, left, top, bot, \
+-                                               pri, sec, edge
++%macro CDEF8_EXTRACT_DX 2 ; dst, dx
++%if %2 == -2
++    mova            %1, m5
++%elif %2 == -1
++    vpalignr        %1, m7, m5, 2
++%elif %2 == 0
++    vpalignr        %1, m7, m5, 4
++%elif %2 == 1
++    vpalignr        %1, m7, m5, 6
++%elif %2 == 2
++    vpalignr        %1, m7, m5, 8
++%endif
++%endmacro
++
++%macro CDEF8_MINMAX 2 ; tap, init (1=init with m1, 0=update)
++%if %2
++    pmaxsw         m11, m1, %1
++    pminuw         m12, m1, %1
++%else
++    pmaxsw         m11, %1
++    pminuw         m12, %1
++%endif
++%endmacro
++
++; role: S1 (wt 1 -> m0), S0 (wt 2 -> m0), P0 (wt m9 -> m8), P1 (wt m10 -> m0), PS0 (both S0->m0 and P0->m8)
++; args: dx, do_mm (0/1), init_mm (0/1), zero_m0 (0/1), zero_m8 (0/1)
++%macro CDEF8_TAP_S1 4 ; dx, do_mm, init_mm, zero_m0
++    CDEF8_EXTRACT_DX m2, %1
++%if %2
++    CDEF8_MINMAX    m2, %3
++%endif
++    psubw           m2, m1
++    pabsw           m3, m2
++    SFT8_SEC(m4, m3)
++    psubusw         m4, m13, m4
++    pminsw          m4, m3
++    psignw          m4, m2
++%if %4
++    mova            m0, m4
++%else
++    paddw           m0, m4
++%endif
++%endmacro
++
++%macro CDEF8_TAP_S0 4 ; dx, do_mm, init_mm, zero_m0
++    CDEF8_EXTRACT_DX m2, %1
++%if %2
++    CDEF8_MINMAX    m2, %3
++%endif
++    psubw           m2, m1
++    pabsw           m3, m2
++    SFT8_SEC(m4, m3)
++    psubusw         m4, m13, m4
++    pminsw          m4, m3
++    psignw          m4, m2
++%if %4
++    paddw           m0, m4, m4
++%else
++    paddw           m4, m4
++    paddw           m0, m4
++%endif
++%endmacro
++
++%macro CDEF8_TAP_P0 4 ; dx, do_mm, init_mm, zero_m8
++    CDEF8_EXTRACT_DX m2, %1
++%if %2
++    CDEF8_MINMAX    m2, %3
++%endif
++    psubw           m2, m1
++    pabsw           m3, m2
++    SFT8_PRI(m4, m3)
++    psubusw         m4, m6, m4
++    pminsw          m4, m3
++    psignw          m4, m2
++%if %4
++    mova            m8, m4
++%else
++    paddw           m8, m4
++%endif
++%endmacro
++
++%macro CDEF8_TAP_P1 4 ; dx, do_mm, init_mm, zero_m0
++    CDEF8_EXTRACT_DX m2, %1
++%if %2
++    CDEF8_MINMAX    m2, %3
++%endif
++    psubw           m2, m1
++    pabsw           m3, m2
++    SFT8_PRI(m4, m3)
++    psubusw         m4, m6, m4
++    pminsw          m4, m3
++    psignw          m4, m2
++    pmullw          m4, m10
++%if %4
++    mova            m0, m4
++%else
++    paddw           m0, m4
++%endif
++%endmacro
++
++%macro CDEF8_TAP_PS0 4 ; dx, init_mm, zero_m0, zero_m8
++    CDEF8_EXTRACT_DX m2, %1
++    CDEF8_MINMAX    m2, %2
++    psubw           m2, m1
++    pabsw           m3, m2
++    SFT8_SEC(m4, m3)
++    psubusw         m4, m13, m4
++    pminsw          m4, m3
++    psignw          m4, m2
++%if %3
++    paddw           m0, m4, m4
++%else
++    paddw           m4, m4
++    paddw           m0, m4
++%endif
++    SFT8_PRI(m4, m3)
++    psubusw         m4, m6, m4
++    pminsw          m4, m3
++    psignw          m4, m2
++%if %4
++    mova            m8, m4
++%else
++    paddw           m8, m4
++%endif
++%endmacro
++
++%macro CDEF8_FINISH 2 ; has_pri, do_clamp
++%if %1
++    pmullw          m8, m9
++    paddw           m0, m8
++%endif
++    psraw           m2, m0, 15
++    paddw           m0, m2
++    vpbroadcastd    m2, [r8]             ; pw_2048
++    pmulhrsw        m0, m2
++    paddw           m0, m1
++%if %2
++    pminsw          m0, m11
++    pmaxsw          m0, m12
++%endif
++    mova         [dstq+strideq*0], xm0
++    vextracti128 [dstq+strideq*1], m0, 1
++    add           tmpq, 64
++    add          tmp2q, 64
++    lea           dstq, [dstq+strideq*2]
++    dec           cntd
++%endmacro
++
++%macro CDEF8_KERNELS 1 ; use_mul (1 = pmulhuw, 0 = psrlw)
++%if %1
++    %xdefine SFT8_PRI(dst, src) pmulhuw dst, src, m14
++    %xdefine SFT8_SEC(dst, src) pmulhuw dst, src, m15
++    %xdefine %%SFX
++%else
++    %xdefine SFT8_PRI(dst, src) psrlw dst, src, xm14
++    %xdefine SFT8_SEC(dst, src) psrlw dst, src, xm15
++    %xdefine %%SFX _s
++%endif
++
++; ---- PRI + SEC (5 direction kernels) ----
++ALIGN function_align
++.ps_d04 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_S0    1, 1, 1, 1
++    CDEF8_TAP_S0   -1, 1, 0, 0
++    CDEF8_TAP_S1    2, 1, 0, 0
++    CDEF8_TAP_S1   -2, 1, 0, 0
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P0   -1, 1, 0, 1
++    CDEF8_TAP_S0    0, 1, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_P1   -2, 1, 0, 0
++    CDEF8_TAP_S1    0, 1, 0, 0
++    neg            dyq
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P0    1, 1, 0, 0
++    CDEF8_TAP_S0    0, 1, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_P1    2, 1, 0, 0
++    CDEF8_TAP_S1    0, 1, 0, 0
++    neg            dyq
++    CDEF8_FINISH    1, 1
++    jnz .ps_d04 %+ %%SFX
++    jmp .pri_sec_done
++
++ALIGN function_align
++.ps_d13 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_PS0   1, 1, 1, 1
++    CDEF8_TAP_PS0  -1, 0, 0, 0
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P1   -2, 1, 0, 0
++    CDEF8_TAP_S1    2, 1, 0, 0
++    CDEF8_TAP_S0    0, 1, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_S1   -1, 1, 0, 0
++    neg            dyq
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P1    2, 1, 0, 0
++    CDEF8_TAP_S1   -2, 1, 0, 0
++    CDEF8_TAP_S0    0, 1, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_S1    1, 1, 0, 0
++    neg            dyq
++    CDEF8_FINISH    1, 1
++    jnz .ps_d13 %+ %%SFX
++    jmp .pri_sec_done
++
++ALIGN function_align
++.ps_d2 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_P0    1, 1, 1, 1
++    CDEF8_TAP_P0   -1, 1, 0, 0
++    CDEF8_TAP_P1    2, 1, 0, 1
++    CDEF8_TAP_P1   -2, 1, 0, 0
++    mova            m5, [tmpq+32]
++    mova            m7, [tmp2q+32]
++    CDEF8_TAP_S0    1, 1, 0, 0
++    CDEF8_TAP_S0   -1, 1, 0, 0
++    mova            m5, [tmpq-32]
++    mova            m7, [tmp2q-32]
++    CDEF8_TAP_S0    1, 1, 0, 0
++    CDEF8_TAP_S0   -1, 1, 0, 0
++    mova            m5, [tmpq+64]
++    mova            m7, [tmp2q+64]
++    CDEF8_TAP_S1    2, 1, 0, 0
++    CDEF8_TAP_S1   -2, 1, 0, 0
++    mova            m5, [tmpq-64]
++    mova            m7, [tmp2q-64]
++    CDEF8_TAP_S1    2, 1, 0, 0
++    CDEF8_TAP_S1   -2, 1, 0, 0
++    CDEF8_FINISH    1, 1
++    jnz .ps_d2 %+ %%SFX
++    jmp .pri_sec_done
++
++ALIGN function_align
++.ps_d57 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_S0    1, 1, 1, 1
++    CDEF8_TAP_S0   -1, 1, 0, 0
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_PS0   0, 0, 0, 1
++    CDEF8_TAP_S1    2, 1, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_P1    1, 1, 0, 0
++    CDEF8_TAP_S1   -1, 1, 0, 0
++    neg            dyq
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_PS0   0, 0, 0, 0
++    CDEF8_TAP_S1   -2, 1, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_P1   -1, 1, 0, 0
++    CDEF8_TAP_S1    1, 1, 0, 0
++    neg            dyq
++    CDEF8_FINISH    1, 1
++    jnz .ps_d57 %+ %%SFX
++    jmp .pri_sec_done
++
++ALIGN function_align
++.ps_d6 %+ %%SFX:
++    mova           xm1, [dstq+strideq*0]
++    vinserti128     m1, [dstq+strideq*1], 1
++    mova            m5, [tmpq+32]
++    mova            m7, [tmp2q+32]
++    CDEF8_TAP_P0    0, 1, 1, 1
++    CDEF8_TAP_S0    1, 1, 0, 1
++    CDEF8_TAP_S0   -1, 1, 0, 0
++    mova            m5, [tmpq-32]
++    mova            m7, [tmp2q-32]
++    CDEF8_TAP_P0    0, 1, 0, 0
++    CDEF8_TAP_S0    1, 1, 0, 0
++    CDEF8_TAP_S0   -1, 1, 0, 0
++    mova            m5, [tmpq+64]
++    mova            m7, [tmp2q+64]
++    CDEF8_TAP_P1    0, 1, 0, 0
++    CDEF8_TAP_S1    2, 1, 0, 0
++    CDEF8_TAP_S1   -2, 1, 0, 0
++    mova            m5, [tmpq-64]
++    mova            m7, [tmp2q-64]
++    CDEF8_TAP_P1    0, 1, 0, 0
++    CDEF8_TAP_S1    2, 1, 0, 0
++    CDEF8_TAP_S1   -2, 1, 0, 0
++    CDEF8_FINISH    1, 1
++    jnz .ps_d6 %+ %%SFX
++    jmp .pri_sec_done
++
++; ---- PRI ONLY (5 direction kernels) ----
++ALIGN function_align
++.p_d04 %+ %%SFX:
++    mova           xm1, [dstq+strideq*0]
++    vinserti128     m1, [dstq+strideq*1], 1
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P0   -1, 0, 0, 1
++    mova            m5, [tmpq+dyq*2]
++    CDEF8_TAP_P1   -2, 0, 0, 1
++    neg            dyq
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P0    1, 0, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_P1    2, 0, 0, 0
++    neg            dyq
++    CDEF8_FINISH    1, 0
++    jnz .p_d04 %+ %%SFX
++    jmp .pri_only_done
++
++ALIGN function_align
++.p_d13 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_P0    1, 0, 0, 1
++    CDEF8_TAP_P0   -1, 0, 0, 0
++    mova            m5, [tmpq+dyq]
++    CDEF8_TAP_P1   -2, 0, 0, 1
++    neg            dyq
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P1    2, 0, 0, 0
++    neg            dyq
++    CDEF8_FINISH    1, 0
++    jnz .p_d13 %+ %%SFX
++    jmp .pri_only_done
++
++ALIGN function_align
++.p_d2 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_P0    1, 0, 0, 1
++    CDEF8_TAP_P0   -1, 0, 0, 0
++    CDEF8_TAP_P1    2, 0, 0, 1
++    CDEF8_TAP_P1   -2, 0, 0, 0
++    CDEF8_FINISH    1, 0
++    jnz .p_d2 %+ %%SFX
++    jmp .pri_only_done
++
++ALIGN function_align
++.p_d57 %+ %%SFX:
++    mova           xm1, [dstq+strideq*0]
++    vinserti128     m1, [dstq+strideq*1], 1
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P0    0, 0, 0, 1
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_P1    1, 0, 0, 1
++    neg            dyq
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_P0    0, 0, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_P1   -1, 0, 0, 0
++    neg            dyq
++    CDEF8_FINISH    1, 0
++    jnz .p_d57 %+ %%SFX
++    jmp .pri_only_done
++
++ALIGN function_align
++.p_d6 %+ %%SFX:
++    mova           xm1, [dstq+strideq*0]
++    vinserti128     m1, [dstq+strideq*1], 1
++    mova            m5, [tmpq+32]
++    mova            m7, [tmp2q+32]
++    CDEF8_TAP_P0    0, 0, 0, 1
++    mova            m5, [tmpq-32]
++    mova            m7, [tmp2q-32]
++    CDEF8_TAP_P0    0, 0, 0, 0
++    mova            m5, [tmpq+64]
++    mova            m7, [tmp2q+64]
++    CDEF8_TAP_P1    0, 0, 0, 1
++    mova            m5, [tmpq-64]
++    mova            m7, [tmp2q-64]
++    CDEF8_TAP_P1    0, 0, 0, 0
++    CDEF8_FINISH    1, 0
++    jnz .p_d6 %+ %%SFX
++    jmp .pri_only_done
++
++; ---- SEC ONLY (3 unique direction kernels) ----
++ALIGN function_align
++.s_d04 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_S0    1, 0, 0, 1
++    CDEF8_TAP_S0   -1, 0, 0, 0
++    CDEF8_TAP_S1    2, 0, 0, 0
++    CDEF8_TAP_S1   -2, 0, 0, 0
++    mova            m5, [tmpq+32]
++    mova            m7, [tmp2q+32]
++    CDEF8_TAP_S0    0, 0, 0, 0
++    mova            m5, [tmpq-32]
++    mova            m7, [tmp2q-32]
++    CDEF8_TAP_S0    0, 0, 0, 0
++    mova            m5, [tmpq+64]
++    mova            m7, [tmp2q+64]
++    CDEF8_TAP_S1    0, 0, 0, 0
++    mova            m5, [tmpq-64]
++    mova            m7, [tmp2q-64]
++    CDEF8_TAP_S1    0, 0, 0, 0
++    CDEF8_FINISH    0, 0
++    jnz .s_d04 %+ %%SFX
++    jmp .sec_only_done
++
++ALIGN function_align
++.s_d1357 %+ %%SFX:
++    mova            m5, [tmpq]
++    mova            m7, [tmp2q]
++    vpalignr        m1, m7, m5, 4
++    CDEF8_TAP_S0    1, 0, 0, 1
++    CDEF8_TAP_S0   -1, 0, 0, 0
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_S0    0, 0, 0, 0
++    CDEF8_TAP_S1    2, 0, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_S1   -1, 0, 0, 0
++    neg            dyq
++    mova            m5, [tmpq+dyq]
++    mova            m7, [tmp2q+dyq]
++    CDEF8_TAP_S0    0, 0, 0, 0
++    CDEF8_TAP_S1   -2, 0, 0, 0
++    mova            m5, [tmpq+dyq*2]
++    mova            m7, [tmp2q+dyq*2]
++    CDEF8_TAP_S1    1, 0, 0, 0
++    neg            dyq
++    CDEF8_FINISH    0, 0
++    jnz .s_d1357 %+ %%SFX
++    jmp .sec_only_done
++
++ALIGN function_align
++.s_d26 %+ %%SFX:
++    mova           xm1, [dstq+strideq*0]
++    vinserti128     m1, [dstq+strideq*1], 1
++    mova            m5, [tmpq+32]
++    mova            m7, [tmp2q+32]
++    CDEF8_TAP_S0    1, 0, 0, 1
++    CDEF8_TAP_S0   -1, 0, 0, 0
++    mova            m5, [tmpq-32]
++    mova            m7, [tmp2q-32]
++    CDEF8_TAP_S0    1, 0, 0, 0
++    CDEF8_TAP_S0   -1, 0, 0, 0
++    mova            m5, [tmpq+64]
++    mova            m7, [tmp2q+64]
++    CDEF8_TAP_S1    2, 0, 0, 0
++    CDEF8_TAP_S1   -2, 0, 0, 0
++    mova            m5, [tmpq-64]
++    mova            m7, [tmp2q-64]
++    CDEF8_TAP_S1    2, 0, 0, 0
++    CDEF8_TAP_S1   -2, 0, 0, 0
++    CDEF8_FINISH    0, 0
++    jnz .s_d26 %+ %%SFX
++    jmp .sec_only_done
++%endmacro
++
++%macro CDEF8_PAD_BODY_PAIR 4 ; dst_base_reg, slot_even, slot_odd, perm_sym
++    movu           xm2, [%1+strideq*0]
++    vinserti128     m2, [%1+strideq*1], 1
++    mova            m4, [base+%4]
++    vpermd          m4, m4, m7
++    vpalignr        m2, m2, m4, 12
++    movu           xm3, [%1+strideq*0+12]
++    vinserti128     m3, [%1+strideq*1+12], 1
++    pand            m3, m6
++    por             m3, m5
++    vperm2i128      m4, m0, m2, 0x21
++    mova [px_lo+32*%3], m4
++    vperm2i128      m4, m1, m3, 0x21
++    mova [px_hi+32*%3], m4
++    mova [px_lo+32*%2], m2
++    mova [px_hi+32*%2], m3
++    mova            m0, m2
++    mova            m1, m3
++%endmacro
++
+ %if WIN64
+-    %define         px  rsp+32*4
++cglobal cdef_filter_8x8_16bpc, 5, 9, 9, 32*26, dst, stride, left, top, bot, \
++                                               pri, sec, edge
++    %define px_lo rsp+32*4
++    %define px_hi rsp+32*15
+ %else
+-    %define         px  rsp+32*3
++cglobal cdef_filter_8x8_16bpc, 5, 9, 9, 32*22, dst, stride, left, top, bot, \
++                                               pri, sec, edge
++    %define px_lo rsp+32*0
++    %define px_hi rsp+32*11
+ %endif
+-    %define       base  r8-dir_table8
++    %define base  r8-pw_2048
+     mov          edged, r9m
+-    movu            m0, [dstq+strideq*0]
+-    movu            m1, [dstq+strideq*1]
+-    lea             r6, [dstq+strideq*2]
+-    movu            m2, [r6  +strideq*0]
+-    movu            m3, [r6  +strideq*1]
+-    lea             r6, [r6  +strideq*2]
+-    movu            m4, [r6  +strideq*0]
+-    movu            m5, [r6  +strideq*1]
+-    lea             r6, [r6  +strideq*2]
+-    movu            m6, [r6  +strideq*0]
+-    movu            m7, [r6  +strideq*1]
+-    lea             r8, [dir_table8]
+-    mova   [px+32*0+0], m0
+-    mova   [px+32*1+0], m1
+-    mova   [px+32*2+0], m2
+-    mova   [px+32*3+0], m3
+-    mova   [px+32*4+0], m4
+-    mova   [px+32*5+0], m5
+-    mova   [px+32*6+0], m6
+-    mova   [px+32*7+0], m7
+-    vpbroadcastd    m7, [base+pw_m16384]
+-    test         edgeb, 4 ; HAVE_TOP
++    lea             r8, [pw_2048]
++    vpbroadcastd    m8, [base+pw_m16384]
++    mov           secd, edged
++    and           secd, 2                  ; 0 if !HAVE_RIGHT, 2 if HAVE_RIGHT
++    vpbroadcastq    m6, [base+right_mask_lut+secq*4]
++    pandn           m5, m6, m8             ; right_or: 0 if HAVE_RIGHT, [0,-16384] if !HAVE_RIGHT
++
++    ; ---- Build TOP pair (rows -2, -1) into m0=lo0, m1=hi0 ----
++    test         edgeb, 4                  ; HAVE_TOP
+     jz .no_top
+-    movu            m0, [topq+strideq*0]
+-    movu            m1, [topq+strideq*1]
+-    mova   [px-32*2+0], m0
+-    mova   [px-32*1+0], m1
+-    test         edgeb, 1 ; HAVE_LEFT
++    movu           xm1, [topq+strideq*0+12]
++    vinserti128     m1, [topq+strideq*1+12], 1
++    pand            m1, m6
++    por             m1, m5
++    test         edgeb, 1                  ; HAVE_LEFT
+     jz .top_no_left
+-    movd           xm0, [topq+strideq*0-4]
+-    movd           xm1, [topq+strideq*1-4]
+-    movd   [px-32*2-4], xm0
+-    movd   [px-32*1-4], xm1
+-    jmp .top_done
+-.no_top:
+-    mova   [px-32*2+0], m7
+-    mova   [px-32*1+0], m7
++    movu           xm0, [topq+strideq*0-4]
++    vinserti128     m0, [topq+strideq*1-4], 1
++    jmp .top_store
+ .top_no_left:
+-    movd   [px-32*2-4], xm7
+-    movd   [px-32*1-4], xm7
+-.top_done:
+-    test         edgeb, 8 ; HAVE_BOTTOM
++    movu           xm0, [topq+strideq*0]
++    vinserti128     m0, [topq+strideq*1], 1
++    vpalignr        m0, m0, m8, 12
++    jmp .top_store
++.no_top:
++    mova            m0, m8
++    mova            m1, m8
++.top_store:
++    mova  [px_lo+32*0], m0
++    mova  [px_hi+32*0], m1
++
++    ; ---- Load LEFT padding for body rows 0..7 into m7 ----
++    test         edgeb, 1                  ; HAVE_LEFT
++    jz .body_no_left
++    movu            m7, [leftq]
++    jmp .body_pairs
++.body_no_left:
++    mova            m7, m8
++.body_pairs:
++    CDEF8_PAD_BODY_PAIR dstq, 2, 1, perm_left_01
++    lea           secq, [dstq+strideq*2]
++    CDEF8_PAD_BODY_PAIR secq, 4, 3, perm_left_23
++    lea           secq, [secq+strideq*2]
++    CDEF8_PAD_BODY_PAIR secq, 6, 5, perm_left_45
++    lea           secq, [secq+strideq*2]
++    CDEF8_PAD_BODY_PAIR secq, 8, 7, perm_left_67
++
++    ; ---- Build BOTTOM pair (rows 8, 9) into m2=lo10, m3=hi10 + odd slot 9 ----
++    test         edgeb, 8                  ; HAVE_BOTTOM
+     jz .no_bottom
+-    movu            m0, [botq+strideq*0]
+-    movu            m1, [botq+strideq*1]
+-    mova   [px+32*8+0], m0
+-    mova   [px+32*9+0], m1
+-    test         edgeb, 1 ; HAVE_LEFT
+-    jz .bottom_no_left
+-    movd           xm0, [botq+strideq*0-4]
+-    movd           xm1, [botq+strideq*1-4]
+-    movd   [px+32*8-4], xm0
+-    movd   [px+32*9-4], xm1
+-    jmp .bottom_done
++    movu           xm3, [botq+strideq*0+12]
++    vinserti128     m3, [botq+strideq*1+12], 1
++    pand            m3, m6
++    por             m3, m5
++    test         edgeb, 1                  ; HAVE_LEFT
++    jz .bot_no_left
++    movu           xm2, [botq+strideq*0-4]
++    vinserti128     m2, [botq+strideq*1-4], 1
++    jmp .bot_store
++.bot_no_left:
++    movu           xm2, [botq+strideq*0]
++    vinserti128     m2, [botq+strideq*1], 1
++    vpalignr        m2, m2, m8, 12
++    jmp .bot_store
+ .no_bottom:
+-    mova   [px+32*8+0], m7
+-    mova   [px+32*9+0], m7
+-.bottom_no_left:
+-    movd   [px+32*8-4], xm7
+-    movd   [px+32*9-4], xm7
+-.bottom_done:
+-    test         edgeb, 1 ; HAVE_LEFT
+-    jz .no_left
+-    movd           xm0, [leftq+4*0]
+-    movd           xm1, [leftq+4*1]
+-    movd           xm2, [leftq+4*2]
+-    movd           xm3, [leftq+4*3]
+-    movd   [px+32*0-4], xm0
+-    movd   [px+32*1-4], xm1
+-    movd   [px+32*2-4], xm2
+-    movd   [px+32*3-4], xm3
+-    movd           xm0, [leftq+4*4]
+-    movd           xm1, [leftq+4*5]
+-    movd           xm2, [leftq+4*6]
+-    movd           xm3, [leftq+4*7]
+-    movd   [px+32*4-4], xm0
+-    movd   [px+32*5-4], xm1
+-    movd   [px+32*6-4], xm2
+-    movd   [px+32*7-4], xm3
+-    jmp .left_done
+-.no_left:
+-    REPX {movd [px+32*x-4], xm7}, 0, 1, 2, 3, 4, 5, 6, 7
+-.left_done:
+-    test         edgeb, 2 ; HAVE_RIGHT
+-    jnz .padding_done
+-    REPX {movd [px+32*x+16], xm7}, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+-.padding_done:
+-    CDEF_FILTER      8, 8
++    mova            m2, m8
++    mova            m3, m8
++.bot_store:
++    vperm2i128      m4, m0, m2, 0x21
++    mova  [px_lo+32*9], m4
++    vperm2i128      m4, m1, m3, 0x21
++    mova  [px_hi+32*9], m4
++    mova [px_lo+32*10], m2
++    mova [px_hi+32*10], m3
++
++    ; ---- Dispatch filter ----
++    DEFINE_ARGS dst, stride, tmp2, dir, dy, cnt, sec, tmp
++    movifnidn     cntd, r5m                ; pri
++    mov           secd, r6m                ; sec
++    mov           dird, r7m                ; dir
++    lea           tmpq, [px_lo+32*2]
++    lea          tmp2q, [px_hi+32*2]
++    test          cntd, cntd
++    jz .sec_only
++%if WIN64
++    vpbroadcastw    m6, r5m
++    movaps  [rsp+16*0], xmm9
++    movaps  [rsp+16*1], xmm10
++%else
++    movd           xm6, cntd
++    vpbroadcastw    m6, xm6
++%endif
++    lzcnt          dyd, cntd               ; pridmp
++    rorx           r6d, cntd, 2
++    cmp     dword r10m, 0xfff              ; if (bpc == 12)
++    cmove         cntd, r6d                ;     pri >>= 2
++    and           cntd, 4
++    vpbroadcastd    m9, [base+pri_taps+cntq+8*0]
++    vpbroadcastd   m10, [base+pri_taps+cntq+8*1]
++    mov           secd, r6m
++    test          secd, secd
++    jz .pri_only
++%if WIN64
++    movaps  [rsp+16*2], xmm11
++    movaps  [rsp+16*3], xmm12
++    movaps  [rsp+16*4], xmm13
++    movaps  [rsp+16*5], xmm14
++    movaps  [rsp+16*6], xmm15
++    vpbroadcastw   m13, r6m
++%else
++    movd           xm0, secd
++    vpbroadcastw   m13, xm0
++%endif
++    lzcnt         secd, secd
++    mov           cntd, r8m
++    sub           cntd, 31
++    add           secd, cntd               ; sec_shift
++    add            dyd, cntd               ; pri_shift (sets SF)
++    mov           cntd, 0                  ; preserves SF
++    cmovs          dyd, cntd
++    mov           cntd, 4
++    test           dyd, dyd
++    jz .ps_fallback
++    test          secd, secd
++    jle .ps_fallback
++    vpbroadcastw   m14, [base+shift_mul_lut+dyq*2]
++    vpbroadcastw   m15, [base+shift_mul_lut+secq*2]
++    movsx          dyq, byte [base+dy_sign_lut+dirq]
++    lea           secq, [cdef8_ps_jt]
++    movsxd        dirq, dword [secq+dirq*4]
++    lea           secq, [mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX)]
++    add           secq, dirq
++    jmp           secq
++.ps_fallback:
++    xor           r5d, r5d
++    test          secd, secd
++    cmovs         secd, r5d
++    movq          xm14, dyq
++    movq          xm15, secq
++    mov           cntd, 4
++    movsx          dyq, byte [base+dy_sign_lut+dirq]
++    lea           secq, [cdef8_ps_s_jt]
++    movsxd        dirq, dword [secq+dirq*4]
++    lea           secq, [mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX)]
++    add           secq, dirq
++    jmp           secq
++.pri_sec_done:
++%if WIN64
++    movaps       xmm11, [rsp+16*2]
++    movaps       xmm12, [rsp+16*3]
++    movaps       xmm13, [rsp+16*4]
++    movaps       xmm14, [rsp+16*5]
++    movaps       xmm15, [rsp+16*6]
++%endif
++    jmp .pri_end
++
++.pri_only:
++    mov           cntd, r8m
++    sub           cntd, 31
++    add            dyd, cntd
++    cmovs          dyd, secd               ; secd == 0
++%if WIN64
++    movaps  [rsp+16*5], xmm14
++%endif
++    mov           cntd, 4
++    test           dyd, dyd
++    jz .p_fallback
++    vpbroadcastw   m14, [base+shift_mul_lut+dyq*2]
++    movsx          dyq, byte [base+dy_sign_lut+dirq]
++    lea           secq, [cdef8_p_jt]
++    movsxd        dirq, dword [secq+dirq*4]
++    lea           secq, [mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX)]
++    add           secq, dirq
++    jmp           secq
++.p_fallback:
++    movq          xm14, dyq
++    movsx          dyq, byte [base+dy_sign_lut+dirq]
++    lea           secq, [cdef8_p_s_jt]
++    movsxd        dirq, dword [secq+dirq*4]
++    lea           secq, [mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX)]
++    add           secq, dirq
++    jmp           secq
++.pri_only_done:
++%if WIN64
++    movaps       xmm14, [rsp+16*5]
++%endif
++.pri_end:
++%if WIN64
++    movaps        xmm9, [rsp+16*0]
++    movaps       xmm10, [rsp+16*1]
++%endif
++.end:
++    RET
++
++.sec_only:
++    mov            dyd, r8m                ; damping
++%if WIN64
++    movaps  [rsp+16*4], xmm13
++    movaps  [rsp+16*6], xmm15
++    vpbroadcastw   m13, r6m
++%else
++    movd           xm0, secd
++    vpbroadcastw   m13, xm0
++%endif
++    tzcnt         secd, secd
++    sub            dyd, secd               ; sec_shift
++    mov           cntd, 4
++    test           dyd, dyd
++    jle .s_fallback
++    vpbroadcastw   m15, [base+shift_mul_lut+dyq*2]
++    movsx          dyq, byte [base+dy_sign_lut+dirq]
++    lea           secq, [cdef8_s_jt]
++    movsxd        dirq, dword [secq+dirq*4]
++    lea           secq, [mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX)]
++    add           secq, dirq
++    jmp           secq
++.s_fallback:
++    xor           secd, secd
++    test           dyd, dyd
++    cmovs          dyd, secd
++    movq          xm15, dyq
++    movsx          dyq, byte [base+dy_sign_lut+dirq]
++    lea           secq, [cdef8_s_s_jt]
++    movsxd        dirq, dword [secq+dirq*4]
++    lea           secq, [mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX)]
++    add           secq, dirq
++    jmp           secq
++.sec_only_done:
++%if WIN64
++    movaps       xmm13, [rsp+16*4]
++    movaps       xmm15, [rsp+16*6]
++%endif
++    jmp .end
++
++    CDEF8_KERNELS 1
++    CDEF8_KERNELS 0
++
++SECTION_RODATA
++ALIGN 4
++%define CDEF8_JT_ENT(lbl) dd mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX). %+ lbl - mangle(private_prefix %+ _cdef_filter_8x8_16bpc %+ SUFFIX)
++cdef8_ps_jt:
++    CDEF8_JT_ENT(ps_d04)
++    CDEF8_JT_ENT(ps_d13)
++    CDEF8_JT_ENT(ps_d2)
++    CDEF8_JT_ENT(ps_d13)
++    CDEF8_JT_ENT(ps_d04)
++    CDEF8_JT_ENT(ps_d57)
++    CDEF8_JT_ENT(ps_d6)
++    CDEF8_JT_ENT(ps_d57)
++cdef8_ps_s_jt:
++    CDEF8_JT_ENT(ps_d04_s)
++    CDEF8_JT_ENT(ps_d13_s)
++    CDEF8_JT_ENT(ps_d2_s)
++    CDEF8_JT_ENT(ps_d13_s)
++    CDEF8_JT_ENT(ps_d04_s)
++    CDEF8_JT_ENT(ps_d57_s)
++    CDEF8_JT_ENT(ps_d6_s)
++    CDEF8_JT_ENT(ps_d57_s)
++cdef8_p_jt:
++    CDEF8_JT_ENT(p_d04)
++    CDEF8_JT_ENT(p_d13)
++    CDEF8_JT_ENT(p_d2)
++    CDEF8_JT_ENT(p_d13)
++    CDEF8_JT_ENT(p_d04)
++    CDEF8_JT_ENT(p_d57)
++    CDEF8_JT_ENT(p_d6)
++    CDEF8_JT_ENT(p_d57)
++cdef8_p_s_jt:
++    CDEF8_JT_ENT(p_d04_s)
++    CDEF8_JT_ENT(p_d13_s)
++    CDEF8_JT_ENT(p_d2_s)
++    CDEF8_JT_ENT(p_d13_s)
++    CDEF8_JT_ENT(p_d04_s)
++    CDEF8_JT_ENT(p_d57_s)
++    CDEF8_JT_ENT(p_d6_s)
++    CDEF8_JT_ENT(p_d57_s)
++cdef8_s_jt:
++    CDEF8_JT_ENT(s_d04)
++    CDEF8_JT_ENT(s_d1357)
++    CDEF8_JT_ENT(s_d26)
++    CDEF8_JT_ENT(s_d1357)
++    CDEF8_JT_ENT(s_d04)
++    CDEF8_JT_ENT(s_d1357)
++    CDEF8_JT_ENT(s_d26)
++    CDEF8_JT_ENT(s_d1357)
++cdef8_s_s_jt:
++    CDEF8_JT_ENT(s_d04_s)
++    CDEF8_JT_ENT(s_d1357_s)
++    CDEF8_JT_ENT(s_d26_s)
++    CDEF8_JT_ENT(s_d1357_s)
++    CDEF8_JT_ENT(s_d04_s)
++    CDEF8_JT_ENT(s_d1357_s)
++    CDEF8_JT_ENT(s_d26_s)
++    CDEF8_JT_ENT(s_d1357_s)
++
++SECTION .text
+ 
+ cglobal cdef_dir_16bpc, 4, 7, 6, src, stride, var, bdmax
+     lea             r6, [dir_shift]

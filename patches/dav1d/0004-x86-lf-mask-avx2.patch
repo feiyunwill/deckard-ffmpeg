@@ -1,0 +1,287 @@
+diff --git a/src/x86/lf_mask.asm b/src/x86/lf_mask.asm
+index 7463a75..3e75b1a 100644
+--- a/src/x86/lf_mask.asm
++++ b/src/x86/lf_mask.asm
+@@ -276,36 +276,270 @@ cglobal mask_edges_inter_outer, 4, 11, 4, a, l, by4, bx4, w4, h4, masks, \
+     jmp mangle(private_prefix %+ _mask_edges_inter_outer_sse2).scalar_left
+ %endmacro
+ 
+-INIT_XMM avx2
++; Pack 4 bytes at stride 32 into low 32 bits of dst
++%macro PACK4_STRIDE32 6 ; dst, src, base_off, t1, t2, t3
++    movzx   %1d, byte [%2 + (%3) + 0*32]
++    movzx   %4d, byte [%2 + (%3) + 1*32]
++    movzx   %5d, byte [%2 + (%3) + 2*32]
++    movzx   %6d, byte [%2 + (%3) + 3*32]
++    shl     %4d, 8
++    shl     %6d, 8
++    or      %1d, %4d
++    or      %5d, %6d
++    shl     %5d, 16
++    or      %1d, %5d
++%endmacro
++
++; Pack 8 bytes at stride 32 into 64-bit dst (gather-free parallel tree)
++%macro PACK8_STRIDE32 6 ; dst, src, base_off, t1, t2, t3
++    movzx   %1d, byte [%2 + (%3) + 0*32]
++    movzx   %4d, byte [%2 + (%3) + 1*32]
++    movzx   %5d, byte [%2 + (%3) + 2*32]
++    movzx   %6d, byte [%2 + (%3) + 3*32]
++    shl     %4d, 8
++    shl     %6d, 8
++    or      %1d, %4d
++    or      %5d, %6d
++    shl     %5d, 16
++    or      %1d, %5d
++    movzx   %4d, byte [%2 + (%3) + 4*32]
++    movzx   %5d, byte [%2 + (%3) + 5*32]
++    movzx   %6d, byte [%2 + (%3) + 6*32]
++    shl     %5d, 8
++    or      %4d, %5d
++    movzx   %5d, byte [%2 + (%3) + 7*32]
++    shl     %5d, 8
++    or      %6d, %5d
++    shl     %6d, 16
++    or      %4d, %6d
++    shl     %4q, 32
++    or      %1q, %4q
++%endmacro
++
++INIT_YMM avx2
+ ; void mask_edges_inter_outer(uint8_t *a, uint8_t *l, int by4, int bx4, int w4, int h4,
+ ;                             uint16_t (*masks)[32][3][2], uint8_t txa[2][2][32][32])
+ cglobal mask_edges_inter_outer, 4, 11, 4, a, l, by4, bx4, w4, h4, masks, \
+                                           txa, tmp2, tmp1, mask
+     mov               w4d, w4m
+     mov               h4d, h4m
+-    cmp               w4d, 4
+-    jle mangle(private_prefix %+ _mask_edges_inter_outer_sse2).scalar_top
++    pxor               m1, m1
++    cmp               w4d, 2
++    jle .top_scalar
+     mov            masksq, masksm
+     mov              txaq, txam
+     lea             tmp2d, [by4q*3+96]
+-    rorx            tmp1d, h4d, 27
++    rorx            tmp1d, h4d, 27          ; h4 * 32
+     mov             maskd, -1
+-    pxor               m1, m1
+     lea            masksq, [masksq+tmp2q*4] ; &masks[1][by4][0][0]
+-    add              txaq, 2048
++    add              txaq, 2048             ; &txa[1][0][0][0]
+     bzhi            maskd, maskd, w4d
+     cmp               w4d, 16
+     jg .top_w32
+-    rorx            tmp2d, bx4d, 3
+-    add            masksq, tmp2q
+     cmp               w4d, 8
+     jg .top_w16
++    cmp               w4d, 4
++    jg .top_w8
++.top_w4:
++    movd              xm0, [aq]
++    movd              xm3, [txaq]
++    movd              xm2, [txaq+tmp1q-32]
++    pminub            xm0, xm3
++    pcmpeqb           xm3, xm0, xm1
++    psllw             xm0, 7
++    movd             [aq], xm2
++    pmovmskb           ad, xm3
++    pmovmskb        tmp1d, xm0
++    jmp .top_commit
+ .top_w8:
+-    MASK_EDGE_TOP_VEC   q, b
++    movq              xm0, [aq]
++    movq              xm3, [txaq]
++    movq              xm2, [txaq+tmp1q-32]
++    pminub            xm0, xm3
++    pcmpeqb           xm3, xm0, xm1
++    psllw             xm0, 7
++    movq             [aq], xm2
++    pmovmskb           ad, xm3
++    pmovmskb        tmp1d, xm0
++    jmp .top_commit
+ .top_w16:
+-    MASK_EDGE_TOP_VEC   a, w
+-INIT_YMM avx2
++    mova              xm0, [aq]
++    pminub            xm0, [txaq]
++    mova              xm2, [txaq+tmp1q-32]
++    pcmpeqb           xm3, xm0, xm1
++    psllw             xm0, 7
++    mova             [aq], xm2
++    pmovmskb           ad, xm3
++    pmovmskb        tmp1d, xm0
++    jmp .top_commit
+ .top_w32:
+-    MASK_EDGE_TOP_VEC   u, d
++    movu               m0, [aq]
++    pminub             m0, [txaq]
++    mova               m2, [txaq+tmp1q-32]
++    pcmpeqb            m3, m0, m1
++    psllw              m0, 7
++    movu             [aq], m2
++    pmovmskb           ad, m3
++    pmovmskb        tmp1d, m0
++.top_commit:
++    and                ad, maskd
++    and             tmp1d, maskd
++    xor             maskd, ad
++    xor             maskd, tmp1d
++    shlx               ad, ad, bx4d
++    shlx            tmp1d, tmp1d, bx4d
++    shlx            maskd, maskd, bx4d
++    or       [masksq+4*0], ad
++    or       [masksq+4*1], tmp1d
++    or       [masksq+4*2], maskd
++    jmp .left_dispatch
++
++.top_scalar:
++    ; w4 == 1 or 2: tiny 1-2 iteration scalar top edge
++    mov            masksq, masksm
++    mov              txaq, txam
++    lea             tmp2d, [by4q*3+96]
++    rorx            tmp1d, h4d, 27
++    lea            masksq, [masksq+tmp2q*4]
++    add              txaq, 2048
++    mov             maskd, 1
++    shlx            maskd, maskd, bx4d
++    movzx           tmp2d, byte [aq]
++    cmp             tmp2b, byte [txaq]
++    jbe .ts0_ok
++    movzx           tmp2d, byte [txaq]
++.ts0_ok:
++    or   [masksq+tmp2q*4], maskd
++    mov             tmp2b, byte [txaq+tmp1q-32]
++    mov              [aq], tmp2b
++    cmp               w4d, 1
++    je .left_dispatch
++    add             maskd, maskd
++    movzx           tmp2d, byte [aq+1]
++    cmp             tmp2b, byte [txaq+1]
++    jbe .ts1_ok
++    movzx           tmp2d, byte [txaq+1]
++.ts1_ok:
++    or   [masksq+tmp2q*4], maskd
++    mov             tmp2b, byte [txaq+tmp1q-31]
++    mov            [aq+1], tmp2b
++
++.left_dispatch:
++    ; aq is now free! Vectorize power-of-2 left edges (h4 = 4, 8, 16, 32)
++    ; using gather-free GPR tree packing + AVX2 pminub/pmovmskb + 3x 32-bit OR.
++    cmp               h4d, 32
++    je .left_h32
++    cmp               h4d, 16
++    je .left_h16
++    cmp               h4d, 8
++    je .left_h8
++    cmp               h4d, 4
++    je .left_h4
++    ; Remaining non-power-of-2 or h4 < 4 cases
++    vzeroupper
++    jmp mangle(private_prefix %+ _mask_edges_inter_outer_sse2).scalar_left
++
++.left_h4:
++    mov              txaq, txam
++    lea               w4q, [txaq+w4q-1]
++    movd              xm0, [lq]
++    PACK4_STRIDE32      a, txaq, 0, tmp1, tmp2, mask
++    movd              xm2, ad
++    PACK4_STRIDE32      a, w4q,  0, tmp1, tmp2, mask
++    mov              [lq], ad
++    pminub            xm0, xm2
++    pcmpeqb           xm3, xm0, xm1
++    psllw             xm0, 7
++    pmovmskb           ad, xm3
++    pmovmskb        tmp1d, xm0
++    and                ad, 0xf
++    and             tmp1d, 0xf
++    mov             maskd, 0xf
++    jmp .left_commit
++
++.left_h8:
++    mov              txaq, txam
++    lea               w4q, [txaq+w4q-1]
++    movq              xm0, [lq]
++    PACK8_STRIDE32      a, txaq, 0, tmp1, tmp2, mask
++    movq              xm2, aq
++    PACK8_STRIDE32      a, w4q,  0, tmp1, tmp2, mask
++    mov              [lq], aq
++    pminub            xm0, xm2
++    pcmpeqb           xm3, xm0, xm1
++    psllw             xm0, 7
++    pmovmskb           ad, xm3
++    pmovmskb        tmp1d, xm0
++    movzx              ad, ab
++    movzx           tmp1d, tmp1b
++    mov             maskd, 0xff
++    jmp .left_commit
++
++.left_h16:
++    mov              txaq, txam
++    lea               w4q, [txaq+w4q-1]
++    movu              xm0, [lq]
++    PACK8_STRIDE32      a, txaq,   0, tmp1, tmp2, mask
++    movq              xm2, aq
++    PACK8_STRIDE32      a, txaq, 256, tmp1, tmp2, mask
++    pinsrq            xm2, aq, 1
++    PACK8_STRIDE32      a, w4q,    0, tmp1, tmp2, mask
++    mov              [lq], aq
++    PACK8_STRIDE32      a, w4q,  256, tmp1, tmp2, mask
++    mov            [lq+8], aq
++    pminub            xm0, xm2
++    pcmpeqb           xm3, xm0, xm1
++    psllw             xm0, 7
++    pmovmskb           ad, xm3
++    pmovmskb        tmp1d, xm0
++    mov             maskd, 0xffff
++.left_commit:
++    mov            masksq, masksm
++    lea             tmp2d, [bx4q*3]
++    xor             maskd, ad
++    xor             maskd, tmp1d
++    shlx               ad, ad, by4d
++    shlx            tmp1d, tmp1d, by4d
++    shlx            maskd, maskd, by4d
++    or   [masksq+tmp2q*4+0], ad
++    or   [masksq+tmp2q*4+4], tmp1d
++    or   [masksq+tmp2q*4+8], maskd
++    RET
++
++.left_h32:
++    mov              txaq, txam
++    lea               w4q, [txaq+w4q-1]
++    movu               m0, [lq]
++    PACK8_STRIDE32      a, txaq,   0, tmp1, tmp2, mask
++    movq              xm2, aq
++    PACK8_STRIDE32      a, txaq, 256, tmp1, tmp2, mask
++    pinsrq            xm2, aq, 1
++    PACK8_STRIDE32      a, txaq, 512, tmp1, tmp2, mask
++    movq              xm3, aq
++    PACK8_STRIDE32      a, txaq, 768, tmp1, tmp2, mask
++    pinsrq            xm3, aq, 1
++    vinserti128        m2, m2, xm3, 1
++    PACK8_STRIDE32      a, w4q,    0, tmp1, tmp2, mask
++    mov            [lq+0], aq
++    PACK8_STRIDE32      a, w4q,  256, tmp1, tmp2, mask
++    mov            [lq+8], aq
++    PACK8_STRIDE32      a, w4q,  512, tmp1, tmp2, mask
++    mov           [lq+16], aq
++    PACK8_STRIDE32      a, w4q,  768, tmp1, tmp2, mask
++    mov           [lq+24], aq
++    pminub             m0, m2
++    pcmpeqb            m3, m0, m1
++    psllw              m0, 7
++    pmovmskb           ad, m3
++    pmovmskb        tmp1d, m0
++    mov            masksq, masksm
++    lea             tmp2d, [bx4q*3]
++    mov             maskd, -1
++    xor             maskd, ad
++    xor             maskd, tmp1d
++    or   [masksq+tmp2q*4+0], ad
++    or   [masksq+tmp2q*4+4], tmp1d
++    or   [masksq+tmp2q*4+8], maskd
++    RET
+ 
+ %endif  ; ARCH_X86_64
