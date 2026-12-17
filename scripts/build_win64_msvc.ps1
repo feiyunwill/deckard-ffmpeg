@@ -7,15 +7,17 @@ param(
     [switch]$NoPgoAggressive,
     [string]$PgoDir = "",
     [string]$OutDir = "",
-    [string]$WorkDir = ""
+    [string]$WorkDir = "",
+    [switch]$EnableNvidiaCuda
 )
 
 $ErrorActionPreference = "Stop"
 
 # Self-contained LGPL-2.1+ Windows x64 MSVC build script for deckard-ffmpeg
 # Pinned third-party dependencies:
-#   - dav1d   commit 12da134 (BSD-2-Clause)  https://code.videolan.org/videolan/dav1d.git
-#   - zlib-ng tag    2.3.3   (zlib License)  https://github.com/zlib-ng/zlib-ng.git
+#   - dav1d            commit 12da134  (BSD-2-Clause) https://code.videolan.org/videolan/dav1d.git
+#   - zlib-ng          tag    2.3.3    (zlib License) https://github.com/zlib-ng/zlib-ng.git
+#   - nv-codec-headers tag    n12.2.72.0 (MIT License, opt-in via -EnableNvidiaCuda) https://github.com/FFmpeg/nv-codec-headers.git
 
 $ffSrc = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $WorkDir) { $WorkDir = Join-Path $ffSrc "build-win64" }
@@ -56,6 +58,34 @@ foreach ($tool in @("git", "nasm", "make", "meson", "python")) {
         throw "Required build tool '$tool' not found on PATH."
     }
 }
+if ($EnableNvidiaCuda) {
+    $clangCandidates = @()
+    $pathClang = Get-Command clang -ErrorAction SilentlyContinue
+    if ($pathClang) { $clangCandidates += $pathClang.Source }
+    foreach ($p in @("C:\msys64\ucrt64\bin\clang.exe", "C:\msys64\mingw64\bin\clang.exe", "C:\Program Files\LLVM\bin\clang.exe")) {
+        if ((Test-Path $p) -and ($clangCandidates -notcontains $p)) { $clangCandidates += $p }
+    }
+    $nvptxClang = $null
+    foreach ($cand in $clangCandidates) {
+        $candDir = Split-Path -Parent $cand
+        $oldP = $env:PATH
+        $env:PATH = "$candDir;$oldP"
+        try {
+            $tgts = (& $cand -print-targets 2>&1) -join "`n"
+            if ($tgts -match '\bnvptx64\b') {
+                $nvptxClang = $cand
+                break
+            }
+        } finally {
+            $env:PATH = $oldP
+        }
+    }
+    if (-not $nvptxClang) {
+        throw "No Clang with NVPTX (nvptx64) backend found for --enable-cuda-llvm. Install MSYS2 mingw-w64-ucrt-x86_64-clang (official LLVM win64 installer omits NVPTX)."
+    }
+    $env:PATH = "$(Split-Path -Parent $nvptxClang);$env:PATH"
+    Write-Host "Using NVPTX-capable Clang: $nvptxClang"
+}
 
 # Fetch pinned LGPL-compatible static dependencies if missing
 $zlibSrc = Join-Path $depsDir "zlib-ng"
@@ -74,6 +104,13 @@ if (-not (Test-Path (Join-Path $dav1dSrc "meson.build"))) {
     }
     & git -C $dav1dSrc checkout 12da134
     if ($LASTEXITCODE -ne 0) { throw "Failed to checkout pinned dav1d 12da134" }
+}
+if ($EnableNvidiaCuda) {
+    $nvHdrSrc = Join-Path $depsDir "nv-codec-headers"
+    if (-not (Test-Path (Join-Path $nvHdrSrc "include\ffnvcodec\nvEncodeAPI.h"))) {
+        & git clone --depth 1 --branch n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers.git $nvHdrSrc
+        if ($LASTEXITCODE -ne 0) { throw "Failed to clone nv-codec-headers n12.2.72.0" }
+    }
 }
 
 function To-Unix([string]$p) {
@@ -173,14 +210,38 @@ if errorlevel 1 exit /b 1
         }
     }
 
+    # 2b. Combined neutral-path pkgconfig dir (+ MIT nv-codec-headers when -EnableNvidiaCuda)
+    $pcDir = Join-Path $jBld "pkgconfig"
+    New-Item -ItemType Directory -Force -Path $pcDir | Out-Null
+    Copy-Item -LiteralPath $dav1dPc -Destination (Join-Path $pcDir "dav1d.pc") -Force
+    if ($EnableNvidiaCuda) {
+        $nvPrefix  = Join-Path $jBld "prefix-ffnvcodec"
+        $nvIncDst  = Join-Path $nvPrefix "include\ffnvcodec"
+        New-Item -ItemType Directory -Force -Path $nvIncDst | Out-Null
+        Copy-Item -Path (Join-Path $jBld "deps\nv-codec-headers\include\ffnvcodec\*.h") -Destination $nvIncDst -Force
+        $nvPrefixW = $nvPrefix -replace '\\', '/'
+        $nvPcText  = @"
+prefix=$nvPrefixW
+includedir=`${prefix}/include
+
+Name: ffnvcodec
+Description: FFmpeg version of Nvidia Codec SDK headers (MIT runtime dynamic loader)
+Version: 12.2.72.0
+Cflags: -I`${includedir}
+"@
+        [IO.File]::WriteAllText((Join-Path $pcDir "ffnvcodec.pc"), ($nvPcText -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    }
+
     # 3. Configure & build deckard-ffmpeg (strictly LGPL-2.1+, --disable-gpl)
     $ffObj    = Join-Path $jBld "obj-ffmpeg"
     $uObj     = To-Unix $ffObj
     $uSrc     = To-Unix $jSrc
+    $wSrc     = $jSrc -replace '\\', '/'
+    $cfgSrc   = if ($EnableNvidiaCuda) { $wSrc } else { $uSrc }
     $wOut     = $jOut -replace '\\', '/'
     $wZlibInc = (Join-Path $zlibPrefix "include") -replace '\\', '/'
     $wZlibLib = (Join-Path $zlibPrefix "lib") -replace '\\', '/'
-    $wPcDir   = (Join-Path $dav1dPrefix "lib\pkgconfig") -replace '\\', '/'
+    $wPcDir   = $pcDir -replace '\\', '/'
 
     $extraCFlags   = "-I$wZlibInc -MD -O2 -Ob2 -Gy -Gw -Oi"
     $extraCxxFlags = "-I$wZlibInc -MD -O2 -Ob2 -Gy -Gw -Oi"
@@ -207,6 +268,32 @@ if errorlevel 1 exit /b 1
                 $makeLdsoArg = "'COMMA=,' 'LDSOFLAGS=-USEPROFILE:PGD=$wPgoDir/" + '$$(@F:.dll=.pgd)$$(if $$(or $$(findstring avcodec,$$(@F)),$$(findstring swscale,$$(@F))),$$(COMMA)AGGRESSIVE,)' + "'"
             }
         }
+    }
+
+    $decoders = "h264,hevc,vp8,vp9,av1,libdav1d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text"
+    $hwaccels = "h264_d3d11va,h264_d3d11va2,h264_d3d12va,h264_dxva2,hevc_d3d11va,hevc_d3d11va2,hevc_d3d12va,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,vp9_d3d12va,vp9_dxva2,av1_d3d11va,av1_d3d11va2,av1_d3d12va,av1_dxva2,mpeg2_d3d11va,mpeg2_d3d11va2,mpeg2_d3d12va,mpeg2_dxva2,vc1_d3d11va,vc1_d3d11va2,vc1_d3d12va,vc1_dxva2,wmv3_d3d11va,wmv3_d3d11va2,wmv3_d3d12va,wmv3_dxva2"
+    $encoders = "h264_mf,hevc_mf,aac_mf,gif,rawvideo,pcm_s16le,movtext"
+    $demuxers = "mov,matroska,avi,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat"
+    $muxers   = "mp4,mov,matroska,webm,gif,rawvideo,wav,null"
+    $filters  = "scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample"
+
+    $nvCfgArgs = @()
+    if ($EnableNvidiaCuda) {
+        $decoders += ",h264_cuvid,hevc_cuvid,av1_cuvid,vp9_cuvid,mpeg2_cuvid,vc1_cuvid,wmv1,wmv2,wmav1,wmav2,wmapro,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar"
+        $hwaccels += ",h264_nvdec,hevc_nvdec,av1_nvdec,vp9_nvdec,mpeg2_nvdec,vc1_nvdec"
+        $encoders += ",h264_nvenc,hevc_nvenc,av1_nvenc,aac,prores_ks,pcm_s24le,pcm_f32le"
+        $demuxers += ",asf,dsf,iff"
+        $muxers   += ",mpegts,image2,md5,framemd5"
+        $filters  += ",scale_cuda,transpose_cuda,hwupload_cuda,hwdownload,hwupload,hwmap,colorspace_cuda,yadif_cuda,bwdif_cuda,overlay_cuda,pad_cuda,bilateral_cuda,chromakey_cuda,thumbnail_cuda,transpose,hflip,vflip,pad,setsar,setdar,gblur,blend"
+        $nvCfgArgs = @(
+            "--enable-ffnvcodec",
+            "--enable-cuda-llvm",
+            "--enable-nvenc",
+            "--enable-nvdec",
+            "--enable-cuvid",
+            "--nvcc=clang",
+            "--nvccflags=`"--cuda-gpu-arch=sm_52 -O2`""
+        )
     }
 
     $cfgArgs = @(
@@ -242,14 +329,15 @@ if errorlevel 1 exit /b 1
         "--enable-mediafoundation",
         "--enable-lto",
         "--enable-protocol=file,pipe",
-        "--enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,prores,dnxhd,mjpeg,mpeg4,mpeg2video,vc1,wmv3,flv,vp6,vp6f,vp6a,flashsv,flashsv2,gif,apng,png,exr,dpx,tiff,targa,webp,bmp,ppm,rawvideo,v210,ffv1,cfhd,utvideo,jpeg2000,aac,aac_latm,mp3,mp2,opus,vorbis,flac,alac,ac3,eac3,dca,truehd,mlp,nellymoser,adpcm_swf,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,subrip,srt,ass,ssa,webvtt,movtext,dvdsub,pgssub,text",
-        "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,h264_d3d12va,h264_dxva2,hevc_d3d11va,hevc_d3d11va2,hevc_d3d12va,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,vp9_d3d12va,vp9_dxva2,av1_d3d11va,av1_d3d11va2,av1_d3d12va,av1_dxva2,mpeg2_d3d11va,mpeg2_d3d11va2,mpeg2_d3d12va,mpeg2_dxva2,vc1_d3d11va,vc1_d3d11va2,vc1_d3d12va,vc1_dxva2,wmv3_d3d11va,wmv3_d3d11va2,wmv3_d3d12va,wmv3_dxva2",
-        "--enable-encoder=h264_mf,hevc_mf,aac_mf,gif,rawvideo,pcm_s16le,movtext",
-        "--enable-demuxer=mov,matroska,avi,flv,mpegts,mpegps,mxf,ogg,wav,flac,mp3,aac,aiff,gif,image2,image2pipe,rawvideo,srt,ass,webvtt,apng,webp,png_pipe,exr_pipe,dpx_pipe,tiff_pipe,jpeg_pipe,bmp_pipe,ppm_pipe,image_j2k_pipe,concat",
-        "--enable-muxer=mp4,mov,matroska,webm,gif,rawvideo,wav,null",
+        "--enable-decoder=$decoders",
+        "--enable-hwaccel=$hwaccels",
+        "--enable-encoder=$encoders",
+        "--enable-demuxer=$demuxers",
+        "--enable-muxer=$muxers",
         "--enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,vc1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,dca,mjpeg,png,webp,bmp,gif,jpeg2000",
         "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,av1_frame_split,av1_frame_merge,extract_extradata",
-        "--enable-filter=scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample",
+        "--enable-filter=$filters"
+    ) + $nvCfgArgs + @(
         "--extra-cflags=`"$extraCFlags`"",
         "--extra-cxxflags=`"$extraCxxFlags`"",
         "--extra-ldflags=`"$extraLdFlags`""
@@ -285,7 +373,7 @@ mkdir -p "$uObj"
 cd "$uObj"
 
 if [ ! -f config.h ]; then
-  "$uSrc/configure" \
+  "$cfgSrc/configure" \
     $cfgJoin || { tail -n 60 ffbuild/config.log 2>/dev/null || true; exit 1; }
   printf '%s\n' "$cfgHash" > .configure.sha256
 fi
@@ -336,7 +424,8 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
         $deps = (& $dumpbin /nologo /dependents $bin.FullName) -join "`n"
         $ok = ($usersHits -eq 0) -and ($pdbHits -eq 0) -and ($hdr -match 'Dynamic base') -and
               ($hdr -match 'High Entropy Virtual Addresses') -and ($hdr -match 'NX compatible') -and
-              ($hdr -match '\brepro\b') -and ($PgoMode -eq "PgoGen" -or $deps -notmatch '(?i)pgort')
+              ($hdr -match '\brepro\b') -and ($PgoMode -eq "PgoGen" -or $deps -notmatch '(?i)pgort') -and
+              ($deps -notmatch '(?i)(nvcuda|nvEncodeAPI|nvcuvid|cudart)')
         if (-not $ok) {
             [void]$errors.Add("$($bin.Name)(users=$usersHits,pdb=$pdbHits,dyn=$($hdr -match 'Dynamic base'),repro=$($hdr -match '\brepro\b'))")
         }
@@ -352,7 +441,17 @@ make -j$Jobs install-headers V=1 CCDEP= CXXDEP= ASDEP= HOSTCCDEP=
     try {
         $ErrorActionPreference = "Continue"
         $verOut = & (Join-Path $binDir "ffprobe.exe") -version 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0 -or $verOut -match '--enable-gpl') { throw "LGPL verification failed." }
+        if ($LASTEXITCODE -ne 0 -or $verOut -match '--enable-gpl|--enable-nonfree') { throw "LGPL/nonfree verification failed." }
+        if ($EnableNvidiaCuda) {
+            $encOut = & (Join-Path $binDir "ffmpeg.exe") -v error -encoders 2>&1 | Out-String
+            $fltOut = & (Join-Path $binDir "ffmpeg.exe") -v error -filters 2>&1 | Out-String
+            foreach ($req in @("h264_nvenc", "hevc_nvenc", "av1_nvenc")) {
+                if ($encOut -notmatch $req) { throw "Missing expected NVENC encoder: $req" }
+            }
+            foreach ($req in @("scale_cuda", "transpose_cuda", "hwupload_cuda")) {
+                if ($fltOut -notmatch $req) { throw "Missing expected CUDA-LLVM filter: $req" }
+            }
+        }
     } finally {
         $ErrorActionPreference = $prevEap
         $env:PATH = $prevPath

@@ -5,7 +5,7 @@
 **A performance-engineered, strictly LGPL-2.1+, drop-in ABI-compatible fork of upstream FFmpeg `release/9.1`** — built for [Deckard Player](https://deckardplayer.com/ffmpeg/) and published openly for the community.
 
 - **Website & Interactive Benchmarks:** https://deckardplayer.com/ffmpeg/ (Daily Progress Log: https://deckardplayer.com/ffmpeg/?tab=progress)
-- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p9`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p9) (**Final Bosses + Phase 9 Wave** — beats **VideoLAN `libdav1d 1.5.5`** Same-ISA AVX2 by up to **`4.83x`** on Linux Xeon Granite Rapids & **`4.17x`** on `lf_mask` & **`2.21x`** across all 32/32 film-grain kernels + **`+5.77%`** real 4K 10-bit HDR AV1 6T decode; beats **`libdav1d 1.5.5` ARM64 NEON** on Apple Silicon M1 by up to **`1.35x`** Wiener / **`1.41x`** Paeth; beats **FFmpeg 9.1 ARM64 NEON** on Apple M1 by up to **`2.60x`** VVC ALF / **`2.24x`** `vf_nlmeans` / **`1.97x`** SAO; plus 4 new 2024–2026 x86-64 AVX2-vs-AVX2 FFmpeg kernels up to **`2.33x`** across 5 x86-64 CPUs, zero PGO!)
+- **Latest Release & Prebuilt Win64 LGPL Zip:** [`deckard-9.1-p9.1`](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p9.1) (**Native LGPL NVENC + CUVID + CUDA-LLVM Filters + Final Bosses + Phase 9 Wave** — adds runtime-loaded MIT `ffnvcodec` `h264_nvenc`/`hevc_nvenc`/`av1_nvenc`, NVDEC/CUVID, and all 11 open-source CUDA-LLVM filters (`scale_cuda`, `transpose_cuda`, `hwupload_cuda`, etc.) to the standalone Win64 LGPL CLI release while keeping zero GPL/nonfree code and zero static NVIDIA DLL dependencies; plus `O(1)` DSD64..DSD1024 `.dsf`/`.dff` seeking, `CVE-2026-151021` `vf_v360` bounds clamp, and all `p9` Final Boss wins: beats **VideoLAN `libdav1d 1.5.5`** Same-ISA AVX2 by up to **`4.83x`** & **`4.17x`** on `lf_mask` & **`2.21x`** across 32/32 film-grain kernels + **`+5.77%`** real 4K 10-bit HDR AV1 6T decode; beats **`libdav1d 1.5.5` ARM64 NEON** on Apple M1 by up to **`1.35x`** Wiener / **`1.41x`** Paeth; beats **FFmpeg 9.1 ARM64 NEON** on Apple M1 by up to **`2.60x`** VVC ALF / **`2.24x`** `vf_nlmeans` / **`1.97x`** SAO; plus 4 new 2024–2026 x86-64 AVX2-vs-AVX2 FFmpeg kernels up to **`2.33x`** across 5 x86-64 CPUs, zero PGO!)
 - **Full Technical Reference & Patch Stack:** [`DECKARD.md`](DECKARD.md)
 - **Complete Research Catalog (28 Findings, 9 Rejected/Fixed Experiments & Roadmap):** [`RESEARCH.md`](RESEARCH.md)
 - **Standalone Upstreamable Patch Series (27 Verified FFmpeg Patches + 9 Verified `libdav1d` Patches):** [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) · [`patches/dav1d/README.md`](patches/dav1d/README.md)
@@ -338,14 +338,17 @@ bash bench/run_public_bench.sh ./build
 
 Media players, NLEs, broadcast pipelines, and transcoders (**mpv**, **VLC**, **OBS Studio**, **Jellyfin**, **Blender VSE**, **Kdenlive**, **Shotcut**, **HandBrake**) can evaluate `deckard-ffmpeg` directly:
 - **Linux / macOS:** Build `deckard/9.1` with your standard upstream `./configure` flags — all portable C demux/threading/VP9/HEVC improvements and x86_64 AVX2 / ARM64 NEON SIMD activate automatically via runtime CPUID.
-- **Windows x64:** Drop the 6 LGPL DLLs from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p7) beside any FFmpeg 9.1-linked binary, or build with your own codec matrix via `scripts/build_win64_msvc.ps1`.
-- **Upstreaming:** Prefer cherry-picking individual fixes into upstream FFmpeg? See [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) for our **9 standalone, `checkasm`-verified patches** tested clean (`9/9`) against upstream `release/9.1`.
+- **Windows x64:** Drop the 6 LGPL DLLs from [Releases](https://github.com/timsoret/deckard-ffmpeg/releases/tag/deckard-9.1-p9.1) beside any FFmpeg 9.1-linked binary (standalone Win64 releases include native LGPL `h264_nvenc`/`hevc_nvenc`/`av1_nvenc`, NVDEC/CUVID, and all 11 open-source `*_cuda` filters compiled via `--enable-cuda-llvm`), or build with your own codec matrix via `scripts/build_win64_msvc.ps1`.
+- **Upstreaming:** Prefer cherry-picking individual fixes into upstream FFmpeg? See [`patches/upstream/UPSTREAMING.md`](patches/upstream/UPSTREAMING.md) for our **27 standalone, `checkasm`-verified FFmpeg patches** and [`patches/dav1d/README.md`](patches/dav1d/README.md) for our **9 standalone BSD-2-Clause `libdav1d` patches**.
 
 ## Building & Staying Synced with Upstream
 
 ```powershell
-# Reproducible LGPL-2.1+ Windows x64 LTO build (fetches pinned dav1d + applies patches/dav1d + zlib-ng)
+# Reproducible minimal LGPL-2.1+ Windows x64 LTO build (fetches pinned dav1d + applies patches/dav1d + zlib-ng)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -Jobs 6
+
+# Standalone CLI LGPL-2.1+ build with native NVENC + CUVID + CUDA-LLVM filters (requires MSYS2 Clang with NVPTX target)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -EnableNvidiaCuda -Jobs 6
 
 # Optional 2-step PGO build (defaults to /USEPROFILE:PGD=...,AGGRESSIVE on PgoUse)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -PgoMode PgoGen -OutSubdir pgo-gen -Jobs 6
