@@ -431,6 +431,9 @@ typedef struct MatroskaDemuxContext {
     int cues_parsing_deferred;
     int cues_loaded;
 
+    /* Lazily allocated buffer for Cue-less cluster header probing (avoids 65 KB stack frame). */
+    uint8_t *cluster_probe_buf;
+
     /* Level1 elements and whether they were read yet */
     MatroskaLevel1Element level1_elems[64];
     int num_level1_elems;
@@ -4933,6 +4936,8 @@ static int matroska_parse_vint_buf(const uint8_t *p, int len, uint64_t *val)
     return n;
 }
 
+#define MATROSKA_CLUSTER_PROBE_BUF_SIZE (65536 + 128)
+
 /*
  * Scan [start_pos, end_pos) for the first valid Matroska Cluster (0x1F43B675)
  * and extract its Cluster Timecode (0xE7) in track timebase.
@@ -4943,15 +4948,22 @@ static int matroska_probe_cluster_timecode(MatroskaDemuxContext *matroska,
                                            int64_t *out_pos, int64_t *out_ts)
 {
     AVIOContext *pb = matroska->ctx->pb;
-    uint8_t buf[65536 + 128];
+    uint8_t *buf;
     int64_t pos = start_pos;
     int64_t limit = FFMIN(end_pos, start_pos + (int64_t)8 * 1024 * 1024);
 
     if (pos >= limit)
         return 0;
 
+    if (!matroska->cluster_probe_buf) {
+        matroska->cluster_probe_buf = av_malloc(MATROSKA_CLUSTER_PROBE_BUF_SIZE);
+        if (!matroska->cluster_probe_buf)
+            return 0;
+    }
+    buf = matroska->cluster_probe_buf;
+
     while (pos < limit) {
-        int to_read = (int)FFMIN((int64_t)sizeof(buf), limit - pos);
+        int to_read = (int)FFMIN((int64_t)MATROSKA_CLUSTER_PROBE_BUF_SIZE, limit - pos);
         int got;
         if (to_read < 16)
             break;
@@ -5068,6 +5080,59 @@ static int matroska_cluster_bsearch(MatroskaDemuxContext *matroska,
     return *best_pos >= 0;
 }
 
+/*
+ * Step backward from prev_start toward floor_pos in bounded cluster windows,
+ * parsing each [cpos, prev_start) window completely until av_index_search_timestamp()
+ * yields an entry at pos > min_entry_pos (or >= 0 when min_entry_pos < 0),
+ * or floor_pos is reached.
+ */
+static void matroska_index_backstep(MatroskaDemuxContext *matroska,
+                                    MatroskaTrack *target_track,
+                                    AVStream *st, int64_t timestamp, int flags,
+                                    int64_t floor_pos, int64_t prev_start,
+                                    int64_t min_entry_pos)
+{
+    FFStream *const sti = ffstream(st);
+    int64_t back_step = 1024 * 1024;
+
+    while (prev_start > floor_pos) {
+        int idx = av_index_search_timestamp(st, timestamp, flags);
+        if (idx >= 0 && (min_entry_pos < 0 || sti->index_entries[idx].pos > min_entry_pos))
+            break;
+
+        int64_t probe_lo = FFMAX(floor_pos, prev_start - back_step);
+        int64_t cpos = -1, cts = AV_NOPTS_VALUE;
+        if (matroska_probe_cluster_timecode(matroska, target_track,
+                                            probe_lo, prev_start,
+                                            &cpos, &cts) &&
+            cpos < prev_start) {
+            int bsteps = 0;
+            matroska_reset_status(matroska, 0, cpos);
+            matroska->current_cluster.pos = -1;
+            matroska->done = 0;
+            while (bsteps++ < 262144) {
+                if (matroska->num_levels == 1 &&
+                    avio_tell(matroska->ctx->pb) >= prev_start)
+                    break;
+                matroska_clear_queue(matroska);
+                if (matroska_parse_cluster(matroska) < 0)
+                    break;
+                if (matroska->current_cluster.pos >= prev_start)
+                    break;
+            }
+            prev_start = cpos;
+            back_step = FFMIN(back_step * 2, (int64_t)4 * 1024 * 1024);
+        } else {
+            if (probe_lo <= floor_pos)
+                break;
+            if (back_step < (INT64_MAX / 2))
+                back_step *= 2;
+            else
+                back_step = prev_start - floor_pos;
+        }
+    }
+}
+
 static int matroska_read_seek(AVFormatContext *s, int stream_index,
                               int64_t timestamp, int flags)
 {
@@ -5102,6 +5167,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
                                              &bpos, &bts)) {
                     int clusters_parsed = 0, steps = 0;
                     matroska_reset_status(matroska, 0, bpos);
+                    matroska->current_cluster.pos = -1;
                     matroska->done = 0;
                     while (clusters_parsed < 4 && steps++ < 4096 &&
                            av_index_search_timestamp(st, timestamp, flags) < 0) {
@@ -5111,6 +5177,15 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
                             break;
                         if (matroska->current_cluster.pos != prev_cpos)
                             clusters_parsed++;
+                    }
+                    /* If bpos landed mid-GOP (no keyframe <= timestamp in that cluster),
+                     * step backward toward segment_start so AVSEEK_FLAG_BACKWARD never
+                     * silently clamps forward to the next GOP's keyframe. */
+                    if ((flags & AVSEEK_FLAG_BACKWARD) &&
+                        av_index_search_timestamp(st, timestamp, flags) < 0) {
+                        matroska_index_backstep(matroska, target_track, st,
+                                                timestamp, flags,
+                                                matroska->segment_start, bpos, -1);
                     }
                 }
             }
@@ -5157,36 +5232,51 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
 
     if (!matroska->cues_loaded && (s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
         index >= 0 && index + 1 < sti->nb_index_entries &&
-        timestamp > sti->index_entries[index].timestamp &&
-        sti->index_entries[index + 1].pos - sti->index_entries[index].pos > 2 * 1024 * 1024) {
-        /* Cue-less MKV/WebM interior gap: binary-search Cluster sync inside [index, index+1] */
-        MatroskaTrack *target_track = NULL;
-        tracks = matroska->tracks.elem;
-        for (i = 0; i < matroska->tracks.nb_elem; i++) {
-            if (tracks[i].stream == st) {
-                target_track = &tracks[i];
-                break;
-            }
-        }
-        if (target_track) {
-            int64_t bpos = -1, bts = AV_NOPTS_VALUE;
-            if (matroska_cluster_bsearch(matroska, target_track, timestamp,
-                                         sti->index_entries[index].pos,
-                                         sti->index_entries[index + 1].pos,
-                                         &bpos, &bts) &&
-                bpos > sti->index_entries[index].pos) {
-                int clusters_parsed = 0, steps = 0;
-                matroska_reset_status(matroska, 0, bpos);
-                matroska->done = 0;
-                while (clusters_parsed < 3 && steps++ < 4096) {
-                    int64_t prev_cpos = matroska->current_cluster.pos;
-                    matroska_clear_queue(matroska);
-                    if (matroska_parse_cluster(matroska) < 0)
-                        break;
-                    if (matroska->current_cluster.pos != prev_cpos)
-                        clusters_parsed++;
+        timestamp > sti->index_entries[index].timestamp) {
+        int64_t pos_gap = sti->index_entries[index + 1].pos - sti->index_entries[index].pos;
+        int64_t ts_gap  = sti->index_entries[index + 1].timestamp - sti->index_entries[index].timestamp;
+        int64_t ts_2s   = (st->time_base.num > 0 && st->time_base.den > 0)
+                          ? av_rescale_q(2, (AVRational){ 1, 1 }, st->time_base)
+                          : INT64_MAX;
+        if (pos_gap > 2 * 1024 * 1024 || (pos_gap > 65536 && ts_gap > ts_2s)) {
+            /* Cue-less MKV/WebM interior gap: binary-search Cluster sync inside [index, index+1] */
+            MatroskaTrack *target_track = NULL;
+            tracks = matroska->tracks.elem;
+            for (i = 0; i < matroska->tracks.nb_elem; i++) {
+                if (tracks[i].stream == st) {
+                    target_track = &tracks[i];
+                    break;
                 }
-                index = av_index_search_timestamp(st, timestamp, flags);
+            }
+            if (target_track) {
+                int64_t orig_pos = sti->index_entries[index].pos;
+                int64_t bpos = -1, bts = AV_NOPTS_VALUE;
+                if (matroska_cluster_bsearch(matroska, target_track, timestamp,
+                                             orig_pos,
+                                             sti->index_entries[index + 1].pos,
+                                             &bpos, &bts) &&
+                    bpos > orig_pos) {
+                    int clusters_parsed = 0, steps = 0;
+                    matroska_reset_status(matroska, 0, bpos);
+                    matroska->current_cluster.pos = -1;
+                    matroska->done = 0;
+                    while (clusters_parsed < 3 && steps++ < 4096) {
+                        int64_t prev_cpos = matroska->current_cluster.pos;
+                        matroska_clear_queue(matroska);
+                        if (matroska_parse_cluster(matroska) < 0)
+                            break;
+                        if (matroska->current_cluster.pos != prev_cpos)
+                            clusters_parsed++;
+                    }
+                    index = av_index_search_timestamp(st, timestamp, flags);
+                    if ((flags & AVSEEK_FLAG_BACKWARD) &&
+                        (index < 0 || sti->index_entries[index].pos <= orig_pos)) {
+                        matroska_index_backstep(matroska, target_track, st,
+                                                timestamp, flags,
+                                                orig_pos, bpos, orig_pos);
+                        index = av_index_search_timestamp(st, timestamp, flags);
+                    }
+                }
             }
         }
     }
@@ -5236,6 +5326,7 @@ static int matroska_read_close(AVFormatContext *s)
     int n;
 
     matroska_clear_queue(matroska);
+    av_freep(&matroska->cluster_probe_buf);
 
     for (n = 0; n < matroska->tracks.nb_elem; n++)
         if (tracks[n].type == MATROSKA_TRACK_TYPE_AUDIO)
