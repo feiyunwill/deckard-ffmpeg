@@ -192,8 +192,8 @@ static int setup_filter_h_4x4(const SwsImplParams *params, SwsImplResult *out)
     const int pixel_size = ff_sws_pixel_type_size(uop->type);
     const int sizeof_weights = hscale_sizeof_weight(uop);
     const int block_size = params->table->block_size;
-    const int taps_align = 16 / sizeof_weights; /* taps per iteration (XMM) */
-    const int pixels_align = 4; /* pixels per iteration */
+    const int taps_align = 16 / sizeof_weights; /* taps per 128-bit lane */
+    const int pixels_align = 8; /* 8 pixels per 256-bit YMM iteration ([px0..3 | px4..7]) */
     const int filter_size = filter->filter_size;
     const size_t aligned_size = FFALIGN(filter_size, taps_align);
     const int line_size = FFALIGN(filter->dst_size, block_size);
@@ -210,24 +210,25 @@ static int setup_filter_h_4x4(const SwsImplParams *params, SwsImplResult *out)
         return AVERROR(ENOMEM);
 
     /**
-     * Desired memory layout: [w][taps][pixels_align][taps_align]
+     * Desired memory layout: [w/8][taps/taps_align][row 0..3][lane 0..1][taps_align]
      *
-     * Example with taps_align=8, pixels_align=4:
-     *   [a0, a1, ... a7]  weights for pixel 0, taps 0..7
-     *   [b0, b1, ... b7]  weights for pixel 1, taps 0..7
-     *   [c0, c1, ... c7]  weights for pixel 2, taps 0..7
-     *   [d0, d1, ... d7]  weights for pixel 3, taps 0..7
-     *   [a8, a9, ... a15] weights for pixel 0, taps 8..15
-     *   ...
-     *   repeat for all taps, then move on to pixels 4..7, etc.
+     * Pairs pixel i (low 128-bit lane) with pixel i+4 (high 128-bit lane) so each
+     * 32-byte YMM load supplies weights for two pixels simultaneously without
+     * increasing source over_read:
+     *   YMM 0: [px0 taps 0..k-1 | px4 taps 0..k-1]
+     *   YMM 1: [px1 taps 0..k-1 | px5 taps 0..k-1]
+     *   YMM 2: [px2 taps 0..k-1 | px6 taps 0..k-1]
+     *   YMM 3: [px3 taps 0..k-1 | px7 taps 0..k-1]
+     *   repeat for next tap chunk, then move on to pixels 8..15, etc.
      */
     for (int x = 0; x < filter->dst_size; x++) {
         for (int j = 0; j < filter_size; j++) {
             const int xb = x & ~(pixels_align - 1);
             const int jb = j & ~(taps_align - 1);
             const int xi = x - xb, ji = j - jb;
+            const int row = xi & 3, lane = xi >> 2;
             const int w = filter->weights[x * filter_size + j];
-            const int idx = xb * aligned_size + jb * pixels_align + xi * taps_align + ji;
+            const int idx = xb * aligned_size + jb * pixels_align + (row * 2 + lane) * taps_align + ji;
 
             switch (uop->type) {
             case SWS_PIXEL_U8:  weights.i16[idx] = w; break;

@@ -86,6 +86,10 @@ v210enc_10_permd_uv: dd 0,1,4,5 , 1,2,5,6
 v210enc_10_shufb_uv: db 0,1, 8, 9 , -1,2,3,-1 , 10,11,4,5 , -1,12,13,-1
                      db 2,3,10,11 , -1,4,5,-1 , 12,13,6,7 , -1,14,15,-1
 
+ALIGN 32
+v210enc_10_y_mult:   dw 4,1,16,4,1,16,4,1 , 16,4,1,16,0,0,0,0
+v210enc_10_uv_mult:  dw 1,4,16,1,4,16,0,0 , 16,1,4,16,1,4,0,0
+
 SECTION .text
 
 %macro v210_planar_pack_10 0
@@ -140,7 +144,45 @@ v210_planar_pack_10
 
 %if HAVE_AVX2_EXTERNAL
 INIT_YMM avx2
+%if ARCH_X86_64
+; Unified 2-CLIPW / 4-Port-5-uop AVX2 v210 10-bit packer:
+; Uses movu xm1 + vinserti128 for UV (10 YMMs total -> 1 fewer Win64 XMM save, 1 fewer uop/iter),
+; single 32B Y load, pmullw, and hoisted constants across 10 YMM registers.
+cglobal v210_planar_pack_10, 5, 5, 10, y, u, v, dst, width
+    lea     yq, [yq+2*widthq]
+    add     uq, widthq
+    add     vq, widthq
+    neg     widthq
+
+    mova           m2, [v210enc_10_y_mult]
+    mova           m3, [v210enc_10_uv_mult]
+    VBROADCASTI128 m4, [v210_enc_min_10]
+    VBROADCASTI128 m5, [v210_enc_max_10]
+    movu           m6, [v210enc_10_permd_y]
+    VBROADCASTI128 m7, [v210enc_10_shufb_y]
+    movu           m8, [v210enc_10_permd_uv]
+    movu           m9, [v210enc_10_shufb_uv]
+.loop:
+    movu            m0, [yq + widthq*2]
+    movu           xm1, [uq + widthq]
+    vinserti128     m1, m1, [vq + widthq], 1
+    CLIPW           m0, m4, m5
+    CLIPW           m1, m4, m5
+    pmullw          m0, m2
+    pmullw          m1, m3
+    vpermd          m0, m6, m0
+    pshufb          m0, m7
+    vpermd          m1, m8, m1
+    pshufb          m1, m9
+    por             m0, m1
+    movu        [dstq], m0
+    add           dstq, 32
+    add         widthq, 12
+    jl .loop
+    RET
+%else
 v210_planar_pack_10
+%endif
 %endif
 
 %macro v210_planar_pack_10_new 0
