@@ -1,6 +1,20 @@
 # Upstreaming Standalone Patches to FFmpeg
 
-All **20 standalone patches** in `patches/upstream/` are **strictly LGPL-2.1+**, self-contained, verified **bit-exact** with upstream FFmpeg's own unmodified `tests/checkasm/checkasm`, and tested with `git apply --check` (**`20/20` clean, UTF-8 without BOM**) directly on clean upstream `FFmpeg/FFmpeg` `release/9.1` (`0cad0744d7`).
+All **27 standalone patches** in `patches/upstream/` are **strictly LGPL-2.1+**, self-contained, verified **bit-exact** with upstream FFmpeg's own unmodified `tests/checkasm/checkasm`, and tested with `git apply --check` (**`27/27` clean, UTF-8 without BOM**) directly on clean upstream `FFmpeg/FFmpeg` `release/9.1` (`0cad0744d7`).
+
+### Phase 9 + Final Boss ARM64 Series (`0021`–`0027`): 2024–2026 x86-64 AVX2-vs-AVX2 & Apple Silicon ARM64 NEON-vs-NEON
+
+Every speedup below was measured under **ZERO PGO, ZERO LTO, unmodified upstream `checkasm --bench`** directly comparing clean upstream `release/9.1` (`0cad0744d7`) against `deckard-9.1-p9` across **5 x86-64 microarchitectures** (Intel Xeon 6975P-C Granite Rapids, Intel Xeon Platinum 8573C Emerald Rapids, Intel Core i7-7800X Skylake-X, AMD EPYC 9V45 Zen 5, AMD EPYC 9V74 Zen 4) and **Apple Silicon M1 (`macos-15` CI)**:
+
+| Patch | Subsystem | Upstream Same-ISA Author / Era | Same-ISA Result (Zero-PGO, Exact Same ISA) |
+|---|---|---|---|
+| `0027-aarch64-vvc-alf-neon-full-block-chroma-luma.patch` | `libavcodec/aarch64/vvc` | **FFmpeg 8/9 VVC** ARM64 NEON `alf.S` | **Apple M1 NEON-vs-NEON (33/33 wins, 3/3 CI runs):** Chroma **`1.34x–2.60x`** (`64x64_10`: `7260 -> 2871 ns`, `128x128_10`: `28856 -> 12144 ns`), Luma **`1.21x–1.82x`** (`128x128_10`: `44898 -> 24641 ns`) — full-block NEON traversal with packed `(h<<32)\|w` Darwin-safe ABI |
+| `0025-aarch64-vf-nlmeans-neon-telescoping-ssd.patch` | `libavfilter/aarch64` | **FFmpeg** ARM64 NEON `vf_nlmeans_neon.S` | **Apple M1 NEON-vs-NEON (2/2 wins, 3/3 CI runs):** `ssd_integral_image_neon` **`1.99x–2.24x`** (`2421.5 -> 1082.4 ns`), `compute_weights_line_neon` **`1.10x–1.17x`** — telescoping 2D integral recurrence + widened accumulators |
+| `0026-aarch64-h26x-sao-neon-zero-widen-band-edge.patch` | `libavcodec/aarch64/h26x` | **J. Dekker (2022)** ARM64 NEON HEVC + VVC SAO | **Apple M1 NEON-vs-NEON:** 8-bit band **`1.15x–1.97x`** (`hevc_sao_band_8_8`: **`1.73x–1.97x`**, `vvc_sao_band_128_8`: **`1.71x–1.77x`**), 8-bit edge **`1.12x–1.67x`** (`vvc_sao_edge_64_8`: **`1.54x–1.67x`**), 10/12-bit edge up to **`1.18x`** — zero-stack 1-reg pos/neg `tbl` + zero-widening 8-bit + dual-row `zip1` eliminating `ld1` false deps |
+| `0023-swscale-x86-ops-avx2-read-planar-fh-4x4-ymm.patch` | `libswscale/x86` | **Niklas Haas (2025–2026)** `ops_float.asm` AVX2 | **Same-ISA AVX2-vs-AVX2:** `u16_read_planar_fh_*_sinc_*` **`2.14x–2.33x`** Skylake-X, **`1.71x–1.76x`** AMD Zen 4/5, **`1.52x`** Emerald Rapids, **`1.43x–1.46x`** Granite Rapids — 256-bit YMM lane-paired 8-pixel horizontal filtering (`[px0..3 \| px4..7]`) |
+| `0024-x86-v210enc-avx2-10bit-ymm-pack.patch` | `libavcodec/x86` | **Kieran Kunhya** `v210enc.asm` AVX2 | **Same-ISA AVX2-vs-AVX2 (5/5 CPUs):** **`1.58x`** AMD Zen 5, **`1.44x`** AMD Zen 4, **`1.37x`** Skylake-X (nearly matching AVX-512!), **`1.22x–1.23x`** Granite Rapids, **`1.11x`** Emerald Rapids — pure 256-bit YMM 10-bit packing |
+| `0021-x86-vvc-dmvr-avx2-pmaddubsw-and-single-mul-bilinear.patch` | `libavcodec/x86/vvc` | **Nuo Mi (2024)** VVC DMVR AVX2 `dmvr.asm` | **Same-ISA AVX2-vs-AVX2 (5/5 CPUs):** `dmvr_h_10` **`1.56x`** Granite Rapids / **`1.33x`** Zen 4 / **`1.31x`** Emerald Rapids / **`1.57x`** Skylake-X; `dmvr_v_10` **`1.25x–1.44x`**; `dmvr_hv_12` **`1.15x–1.42x`**; `dmvr_h_8`/`v_8`/`hv_8` **`1.21x–1.36x`** — algebraic single-mul 10-bit `pmulhrsw` + zero-`pmovzxbw` 8-bit `pmaddubsw` + packed `.w4` |
+| `0022-x86-vvc-of-avx2-bdof-vertical-first.patch` | `libavcodec/x86/vvc` | **Nuo Mi (2024)** VVC BDOF AVX2 `of.asm` | **Same-ISA AVX2-vs-AVX2 (9/9 kernels faster on ALL 5 CPUs!):** **`1.25x–1.37x`** Granite Rapids, **`1.28x–1.36x`** Emerald Rapids, **`1.15x–1.32x`** Zen 4/5, **`1.21x–1.55x`** Skylake-X — vertical-first transposed gradient & motion-offset pipeline |
 
 ### Same-ISA Hall-of-Fame Proof Series (`0006`–`0020`): Beating Existing Human-Written `INIT_YMM avx2` with Better `INIT_YMM avx2`
 
