@@ -114,7 +114,7 @@ typedef struct IffDemuxContext {
     int64_t  body_end;
     int64_t  sbdy_pos;
     int64_t  resume_pos;
-    uint32_t  body_size;
+    uint64_t body_size;
     svx8_compression_type   svx8_compression;
     unsigned  maud_bits;
     unsigned  maud_compression;
@@ -526,10 +526,10 @@ static int iff_read_header(AVFormatContext *s)
         case ID_DST:
         case ID_MDAT:
             iff->body_pos = avio_tell(pb);
-            if (iff->body_pos < 0 || iff->body_pos + data_size > INT64_MAX)
+            if (iff->body_pos < 0 || data_size > (uint64_t)INT64_MAX - (uint64_t)iff->body_pos)
                 return AVERROR_INVALIDDATA;
 
-            iff->body_end = iff->body_pos + data_size;
+            iff->body_end = iff->body_pos + (int64_t)data_size;
             iff->body_size = data_size;
             if (chunk_id == ID_DST) {
                 int ret = read_dst_frame(s, NULL);
@@ -808,7 +808,8 @@ static int iff_read_header(AVFormatContext *s)
         avio_seek(pb, iff->body_pos, SEEK_SET);
 
     if (sta) {
-        avpriv_set_pts_info(sta, 32, 1, sta->codecpar->sample_rate);
+        avpriv_set_pts_info(sta, (iff->is_64bit || sta->codecpar->codec_tag == ID_DSD) ? 64 : 32,
+                            1, sta->codecpar->sample_rate);
 
         if (sta->codecpar->codec_id != AV_CODEC_ID_NONE) {
             /* codec_id already set by PROP or SXHD chunk */
@@ -853,6 +854,9 @@ static int iff_read_header(AVFormatContext *s)
                                     sta->codecpar->bits_per_coded_sample;
         if ((sta->codecpar->codec_tag == ID_DSD || iff->form_tag == ID_MAUD) && sta->codecpar->block_align <= 0)
             return AVERROR_INVALIDDATA;
+        if (sta->codecpar->codec_tag == ID_DSD && sta->codecpar->ch_layout.nb_channels > 0 &&
+            iff->body_end > iff->body_pos)
+            sta->duration = (iff->body_end - iff->body_pos) / sta->codecpar->ch_layout.nb_channels;
     }
 
     if (stv) {
@@ -961,6 +965,12 @@ static int iff_read_packet(AVFormatContext *s,
         AVStream *sta = s->streams[iff->audio_stream_index];
         if (sta->codecpar->codec_tag == ID_DSD || iff->form_tag == ID_MAUD) {
             ret = av_get_packet(pb, pkt, FFMIN(iff->body_end - pos, 1024 * sta->codecpar->block_align));
+            if (ret >= 0 && sta->codecpar->codec_tag == ID_DSD && sta->codecpar->ch_layout.nb_channels > 0) {
+                int channels = sta->codecpar->ch_layout.nb_channels;
+                pkt->pos = pos;
+                pkt->pts = (pos - iff->body_pos) / channels;
+                pkt->duration = ret / channels;
+            }
         } else if (sta->codecpar->codec_tag == ID_DST) {
             return read_dst_frame(s, pkt);
         } else {
@@ -1026,6 +1036,38 @@ static int iff_read_packet(AVFormatContext *s,
     return ret;
 }
 
+static int iff_read_seek(AVFormatContext *s, int stream_index,
+                         int64_t timestamp, int flags)
+{
+    IffDemuxContext *iff = s->priv_data;
+    AVStream *sta;
+    int channels;
+    int64_t total_samples, target, pos;
+
+    if ((flags & AVSEEK_FLAG_BYTE) || !(s->pb->seekable & AVIO_SEEKABLE_NORMAL))
+        return -1;
+    if (iff->audio_stream_index < 0 || iff->video_stream_index >= 0 ||
+        stream_index != iff->audio_stream_index)
+        return -1;
+
+    sta = s->streams[iff->audio_stream_index];
+    channels = sta->codecpar->ch_layout.nb_channels;
+    if (sta->codecpar->codec_tag != ID_DSD || channels <= 0 || iff->body_end <= iff->body_pos)
+        return -1;
+
+    total_samples = (iff->body_end - iff->body_pos) / channels;
+    target = av_clip64(timestamp, 0, total_samples);
+    pos = iff->body_pos + target * channels;
+    if (pos > iff->body_end)
+        pos = iff->body_end;
+
+    if (avio_seek(s->pb, pos, SEEK_SET) < 0)
+        return -1;
+
+    avpriv_update_cur_dts(s, sta, target);
+    return 0;
+}
+
 const FFInputFormat ff_iff_demuxer = {
     .p.name         = "iff",
     .p.long_name    = NULL_IF_CONFIG_SMALL("IFF (Interchange File Format)"),
@@ -1034,4 +1076,5 @@ const FFInputFormat ff_iff_demuxer = {
     .read_probe     = iff_probe,
     .read_header    = iff_read_header,
     .read_packet    = iff_read_packet,
+    .read_seek      = iff_read_seek,
 };

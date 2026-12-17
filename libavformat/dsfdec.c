@@ -20,6 +20,7 @@
  */
 
 #include "libavutil/channel_layout.h"
+#include "libavutil/common.h"
 #include "libavutil/intreadwrite.h"
 #include "avformat.h"
 #include "demux.h"
@@ -69,8 +70,9 @@ static int dsf_read_header(AVFormatContext *s)
     DSFContext *dsf = s->priv_data;
     AVIOContext *pb = s->pb;
     AVStream *st;
-    uint64_t id3pos;
+    uint64_t id3pos, audio_samples, chunk_size;
     unsigned int channel_type;
+    uint32_t sample_rate;
     int channels;
 
     avio_skip(pb, 4);
@@ -84,7 +86,7 @@ static int dsf_read_header(AVFormatContext *s)
 
     avio_skip(pb, 8);
     id3pos = avio_rl64(pb);
-    if (pb->seekable & AVIO_SEEKABLE_NORMAL) {
+    if (id3pos > 0 && id3pos <= INT64_MAX && (pb->seekable & AVIO_SEEKABLE_NORMAL)) {
         read_id3(s, id3pos);
         avio_seek(pb, 28, SEEK_SET);
     }
@@ -118,7 +120,10 @@ static int dsf_read_header(AVFormatContext *s)
         av_log(s, AV_LOG_ERROR, "Channel count mismatch\n");
         return AVERROR(EINVAL);
     }
-    st->codecpar->sample_rate  = avio_rl32(pb) / 8;
+    sample_rate = avio_rl32(pb);
+    if (sample_rate < 8)
+        return AVERROR_INVALIDDATA;
+    st->codecpar->sample_rate  = sample_rate / 8;
 
     if (st->codecpar->ch_layout.nb_channels <= 0)
         return AVERROR_INVALIDDATA;
@@ -132,7 +137,10 @@ static int dsf_read_header(AVFormatContext *s)
     }
     st->codecpar->format = AV_SAMPLE_FMT_DSD;
 
-    dsf->audio_size = avio_rl64(pb) / 8 * st->codecpar->ch_layout.nb_channels;
+    audio_samples = avio_rl64(pb) / 8;
+    if (audio_samples > (uint64_t)INT64_MAX / st->codecpar->ch_layout.nb_channels)
+        return AVERROR_INVALIDDATA;
+    dsf->audio_size = audio_samples * st->codecpar->ch_layout.nb_channels;
     st->codecpar->block_align = avio_rl32(pb);
     if (st->codecpar->block_align > INT_MAX / st->codecpar->ch_layout.nb_channels ||
         st->codecpar->block_align <= 0) {
@@ -149,8 +157,18 @@ static int dsf_read_header(AVFormatContext *s)
     dsf->data_end = avio_tell(pb);
     if (avio_rl32(pb) != MKTAG('d', 'a', 't', 'a'))
         return AVERROR_INVALIDDATA;
-    dsf->data_size = avio_rl64(pb) - 12;
-    dsf->data_end += dsf->data_size + 12;
+    chunk_size = avio_rl64(pb);
+    if (chunk_size < 12 || chunk_size > (uint64_t)INT64_MAX - dsf->data_end)
+        return AVERROR_INVALIDDATA;
+    dsf->data_size = chunk_size - 12;
+    dsf->data_end += chunk_size;
+
+    if (dsf->audio_size > 0) {
+        uint64_t valid_bytes = FFMIN(dsf->audio_size, dsf->data_size);
+        st->duration = valid_bytes / st->codecpar->ch_layout.nb_channels;
+    } else if (dsf->data_size > 0) {
+        st->duration = dsf->data_size / st->codecpar->ch_layout.nb_channels;
+    }
 
     return 0;
 }
@@ -165,58 +183,112 @@ static int dsf_read_packet(AVFormatContext *s, AVPacket *pkt)
     int channels = st->codecpar->ch_layout.nb_channels;
     int ret;
 
-    if (pos >= dsf->data_end)
+    if (pos < 0 || (uint64_t)pos >= dsf->data_end)
         return AVERROR_EOF;
 
-    if (dsf->data_size > dsf->audio_size) {
-        int last_packet = pos == (dsf->data_end - st->codecpar->block_align);
+    if (dsf->audio_size > 0 && dsf->data_size > dsf->audio_size) {
+        int64_t data_pos = pos - si->data_offset;
+        if (data_pos < 0 || (uint64_t)data_pos >= dsf->audio_size)
+            return AVERROR_EOF;
 
-        if (last_packet) {
-            int64_t data_pos = pos - si->data_offset;
+        if ((uint64_t)data_pos + st->codecpar->block_align > dsf->audio_size) {
             int64_t packet_size = dsf->audio_size - data_pos;
-            int64_t skip_size = dsf->data_size - data_pos - packet_size;
+            int64_t block_rem = FFMIN((int64_t)(dsf->data_end - (uint64_t)pos),
+                                      (int64_t)st->codecpar->block_align);
+            int64_t skip_size = block_rem - packet_size;
             uint8_t *dst;
             int ch;
 
-            if (packet_size <= 0 || skip_size <= 0)
+            if (packet_size <= 0 || skip_size < 0)
                 return AVERROR_INVALIDDATA;
 
             if ((ret = av_new_packet(pkt, packet_size)) < 0)
                 return ret;
             dst = pkt->data;
-            for (ch = 0; ch < st->codecpar->ch_layout.nb_channels; ch++) {
-                ret = avio_read(pb, dst,  packet_size / st->codecpar->ch_layout.nb_channels);
-                if (ret < packet_size / st->codecpar->ch_layout.nb_channels)
+            for (ch = 0; ch < channels; ch++) {
+                ret = avio_read(pb, dst, packet_size / channels);
+                if (ret < packet_size / channels)
                     return AVERROR_EOF;
 
                 dst += ret;
-                avio_skip(pb, skip_size / st->codecpar->ch_layout.nb_channels);
+                if (skip_size > 0)
+                    avio_skip(pb, skip_size / channels);
             }
 
             pkt->pos = pos;
             pkt->stream_index = 0;
-            pkt->pts = (pos - si->data_offset) / channels;
+            pkt->pts = data_pos / channels;
             pkt->duration = packet_size / channels;
             return 0;
         }
     }
-    ret = av_get_packet(pb, pkt, FFMIN(dsf->data_end - pos, st->codecpar->block_align));
+    ret = av_get_packet(pb, pkt, FFMIN(dsf->data_end - (uint64_t)pos, st->codecpar->block_align));
     if (ret < 0)
         return ret;
 
     pkt->stream_index = 0;
     pkt->pts = (pos - si->data_offset) / channels;
-    pkt->duration = st->codecpar->block_align / channels;
+    pkt->duration = ret / channels;
 
+    return 0;
+}
+
+static int dsf_read_seek(AVFormatContext *s, int stream_index,
+                         int64_t timestamp, int flags)
+{
+    FFFormatContext *const si = ffformatcontext(s);
+    DSFContext *dsf = s->priv_data;
+    AVStream *st;
+    int channels, block_align;
+    int64_t pkt_samples, total_samples, target, block_idx, pos;
+    uint64_t valid_bytes;
+
+    if (stream_index != 0 || (flags & AVSEEK_FLAG_BYTE) ||
+        !(s->pb->seekable & AVIO_SEEKABLE_NORMAL))
+        return -1;
+
+    st = s->streams[0];
+    channels = st->codecpar->ch_layout.nb_channels;
+    block_align = st->codecpar->block_align;
+    if (channels <= 0 || block_align <= 0)
+        return -1;
+
+    pkt_samples = block_align / channels;
+    if (pkt_samples <= 0)
+        return -1;
+
+    valid_bytes = (dsf->audio_size > 0 && dsf->audio_size < dsf->data_size)
+                  ? dsf->audio_size : dsf->data_size;
+    total_samples = valid_bytes / channels;
+    target = av_clip64(timestamp, 0, total_samples);
+
+    if (target >= total_samples) {
+        pos = (int64_t)dsf->data_end;
+        if (avio_seek(s->pb, pos, SEEK_SET) < 0)
+            return -1;
+        avpriv_update_cur_dts(s, st, total_samples);
+        return 0;
+    }
+
+    block_idx = target / pkt_samples;
+    pos = si->data_offset + block_idx * (int64_t)block_align;
+    if ((uint64_t)pos > dsf->data_end)
+        pos = (int64_t)dsf->data_end;
+
+    if (avio_seek(s->pb, pos, SEEK_SET) < 0)
+        return -1;
+
+    avpriv_update_cur_dts(s, st, (pos - si->data_offset) / channels);
     return 0;
 }
 
 const FFInputFormat ff_dsf_demuxer = {
     .p.name         = "dsf",
     .p.long_name    = NULL_IF_CONFIG_SMALL("DSD Stream File (DSF)"),
-    .p.flags        = AVFMT_GENERIC_INDEX | AVFMT_NO_BYTE_SEEK,
+    .p.flags        = AVFMT_NO_BYTE_SEEK,
     .priv_data_size = sizeof(DSFContext),
     .read_probe     = dsf_probe,
     .read_header    = dsf_read_header,
     .read_packet    = dsf_read_packet,
+    .read_seek      = dsf_read_seek,
 };
