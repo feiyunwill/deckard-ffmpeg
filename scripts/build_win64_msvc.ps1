@@ -83,7 +83,6 @@ if ($EnableNvidiaCuda) {
     if (-not $nvptxClang) {
         throw "No Clang with NVPTX (nvptx64) backend found for --enable-cuda-llvm. Install MSYS2 mingw-w64-ucrt-x86_64-clang (official LLVM win64 installer omits NVPTX)."
     }
-    $env:PATH = "$(Split-Path -Parent $nvptxClang);$env:PATH"
     Write-Host "Using NVPTX-capable Clang: $nvptxClang"
 }
 
@@ -278,7 +277,18 @@ Cflags: -I`${includedir}
     $filters  = "scale,fps,trim,setpts,split,palettegen,paletteuse,format,aformat,anull,null,buffer,buffersink,abuffer,abuffersink,crop,aresample"
 
     $nvCfgArgs = @()
+    $nvPathPrefix = ""
+    $nvccVerify = ""
     if ($EnableNvidiaCuda) {
+        $wNvptxClang = $nvptxClang -replace '\\', '/'
+        $uNvptxDir   = To-Unix (Split-Path -Parent $nvptxClang)
+        if (($wNvptxClang -notmatch '(?i)users') -and ($wNvptxClang -notmatch '\s')) {
+            $nvccBin = $wNvptxClang
+        } else {
+            $nvccBin = "clang"
+            $nvPathPrefix = "${uNvptxDir}:"
+        }
+        $nvccVerify = $nvccBin
         $decoders += ",h264_cuvid,hevc_cuvid,av1_cuvid,vp9_cuvid,mpeg2_cuvid,vc1_cuvid,wmv1,wmv2,wmav1,wmav2,wmapro,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar"
         $hwaccels += ",h264_nvdec,hevc_nvdec,av1_nvdec,vp9_nvdec,mpeg2_nvdec,vc1_nvdec"
         $encoders += ",h264_nvenc,hevc_nvenc,av1_nvenc,aac,prores_ks,pcm_s24le,pcm_f32le"
@@ -291,7 +301,7 @@ Cflags: -I`${includedir}
             "--enable-nvenc",
             "--enable-nvdec",
             "--enable-cuvid",
-            "--nvcc=clang",
+            "--nvcc=$nvccBin",
             "--nvccflags=`"--cuda-gpu-arch=sm_52 -O2`""
         )
     }
@@ -363,12 +373,16 @@ Cflags: -I`${includedir}
     } else { ":" }
 
     $uMsvcHost = To-Unix $msvcHostBin
+    $nvVerifySh = if ($nvccVerify) {
+        "echo `"NVCC=$($nvccVerify)`"; `"$nvccVerify`" -print-targets 2>&1 | grep -qw nvptx64 || { echo `"ERROR: $nvccVerify lacks nvptx64`"; exit 1; }"
+    } else { ":" }
     $shPath = Join-Path $jBld "run_build.sh"
     $shText = @"
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="${uMsvcHost}:`$PATH"
+export PATH="${uMsvcHost}:${nvPathPrefix}`$PATH"
 export PKG_CONFIG_PATH="$wPcDir"
+$nvVerifySh
 mkdir -p "$uObj"
 cd "$uObj"
 

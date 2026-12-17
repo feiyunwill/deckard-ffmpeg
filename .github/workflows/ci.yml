@@ -593,21 +593,30 @@ jobs:
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           # Install MSYS2 UCRT64 Clang (includes NVPTX backend for LGPL --enable-cuda-llvm; official LLVM win64 omits NVPTX)
+          # Do NOT add C:\msys64\ucrt64\bin to GITHUB_PATH so MSYS2 tools never shadow MSVC/choco; build_win64_msvc.ps1 passes --nvcc=C:/msys64/ucrt64/bin/clang.exe directly.
           C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-clang
           if ($LASTEXITCODE -ne 0) { throw "Failed to install MSYS2 UCRT64 Clang via pacman" }
-          echo "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $env:PATH = "C:\msys64\ucrt64\bin;C:\Program Files\NASM;C:\ProgramData\chocolatey\bin;$env:PATH"
+          $env:PATH = "C:\Program Files\NASM;C:\ProgramData\chocolatey\bin;$env:PATH"
           nasm -v
           make --version | Select-Object -First 1
           ninja --version
           pkg-config --version
           meson --version
-          clang --version | Select-Object -First 1
-          if (-not (((& clang -print-targets 2>&1) -join "`n") -match '\bnvptx64\b')) { throw "Clang missing nvptx64 target" }
+          & "C:\msys64\ucrt64\bin\clang.exe" --version | Select-Object -First 1
+          if (-not (((& "C:\msys64\ucrt64\bin\clang.exe" -print-targets 2>&1) -join "`n") -match '\bnvptx64\b')) { throw "MSYS2 Clang missing nvptx64 target" }
       - name: Build LGPL-2.1+ Win64 MSVC LTO SDK (with NVENC + CUVID + CUDA-LLVM)
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -EnableNvidiaCuda -Jobs 4 -OutDir C:\b\ff\ci-out -WorkDir C:\b\ff\ci-work -BuildRoot C:\b\ff
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path C:\b\ff | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_win64_msvc.ps1 -EnableNvidiaCuda -Jobs 4 -OutDir C:\b\ff\ci-out -WorkDir C:\b\ff\ci-work -BuildRoot C:\b\ff *> C:\b\ff\win_build.log
+          $rc = $LASTEXITCODE
+          Get-Content C:\b\ff\win_build.log -Tail 80 -ErrorAction SilentlyContinue
+          if ($rc -ne 0) {
+            $tail = ((Get-Content C:\b\ff\win_build.log -Tail 35 -ErrorAction SilentlyContinue) -join ' | ')
+            Write-Host "::error title=Windows MSVC Build Failed::$tail"
+            exit $rc
+          }
       - name: Build bench_ffmpeg & bench_swscale and run 40-case parity + OOB canary suite
         shell: pwsh
         run: |
